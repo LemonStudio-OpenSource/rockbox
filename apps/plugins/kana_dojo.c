@@ -53,6 +53,15 @@
 #define QS_FEEDBACK 1
 #define QS_DONE 2
 
+#define COLOR_BG      LCD_RGBPACK(12, 19, 29)
+#define COLOR_SURFACE LCD_RGBPACK(23, 36, 51)
+#define COLOR_EDGE    LCD_RGBPACK(49, 68, 86)
+#define COLOR_TEXT    LCD_RGBPACK(232, 238, 242)
+#define COLOR_MUTED   LCD_RGBPACK(147, 166, 181)
+#define COLOR_ACCENT  LCD_RGBPACK(242, 179, 95)
+#define COLOR_GOOD    LCD_RGBPACK(112, 219, 165)
+#define COLOR_BAD     LCD_RGBPACK(255, 118, 118)
+
 /* Gojuuon layout.  -1 marks the unused cells of the ya and wa rows; the
  * standalone "n" (kana 45) closes the last row after "wo". */
 static const signed char grid_map[GRID_ROWS][GRID_COLS] = {
@@ -108,7 +117,23 @@ static const char *const kana_kata[KANA_COUNT] = {
     "ン",
 };
 
+enum { KANA_ACTION_PLAY = LAST_PLUGINLIB_ACTION + 1, KANA_ACTION_HELP };
+#if CONFIG_KEYPAD == IPOD_4G_PAD
+static const struct button_mapping kana_ipod_ctx[] = {
+    { ACTION_NONE, BUTTON_MENU, BUTTON_NONE },
+    { PLA_EXIT, BUTTON_MENU | BUTTON_REPEAT, BUTTON_MENU },
+    { KANA_ACTION_HELP, BUTTON_MENU | BUTTON_REL, BUTTON_MENU },
+    { KANA_ACTION_PLAY, BUTTON_PLAY, BUTTON_NONE },
+    { ACTION_NONE, BUTTON_PLAY | BUTTON_REPEAT, BUTTON_NONE },
+    { ACTION_NONE, BUTTON_PLAY | BUTTON_REL, BUTTON_NONE },
+    LAST_ITEM_IN_LIST__NEXTLIST(CONTEXT_PLUGIN),
+};
+static const struct button_mapping *plugin_contexts[] = {
+    kana_ipod_ctx, pla_main_ctx
+};
+#else
 static const struct button_mapping *plugin_contexts[] = { pla_main_ctx };
+#endif
 
 /* Screen layout, recomputed for every draw so it adapts to any LCD size. */
 struct layout {
@@ -140,16 +165,45 @@ static int q_best_streak;
 static int q_state;
 static int q_last_right;
 static int q_choices[4];
+static int q_order[KANA_COUNT];
+static int help_active;
 
 static int kana_font = FONT_UI;
 
 static void draw_kana(int x, int y, int size, int script, int idx);
 
-static void setup_colors(void)
+static unsigned int saved_foreground;
+static unsigned int saved_background;
+
+static void set_foreground(unsigned int color)
 {
 #if LCD_DEPTH > 1
-    rb->lcd_set_foreground(0xFFFF);
-    rb->lcd_set_background(0x0000);
+    rb->lcd_set_foreground(color);
+#else
+    (void)color;
+#endif
+}
+
+static void set_background(unsigned int color)
+{
+#if LCD_DEPTH > 1
+    rb->lcd_set_background(color);
+#else
+    (void)color;
+#endif
+}
+
+static void setup_colors(void)
+{
+    set_background(COLOR_BG);
+    set_foreground(COLOR_TEXT);
+}
+
+static void restore_colors(void)
+{
+#if LCD_DEPTH > 1
+    rb->lcd_set_background(saved_background);
+    rb->lcd_set_foreground(saved_foreground);
 #endif
 }
 
@@ -182,42 +236,35 @@ static void load_best(void)
     rb->close(fd);
     if (n > 0) {
         buf[n] = '\0';
-        best_ever = rb->atoi(buf);
-        if (best_ever < 0)
-            best_ever = 0;
-        if (best_ever > 9999)
-            best_ever = 9999;
+        int i = 0;
+        /* Saturate while parsing: atoi can overflow before a later clamp. */
+        while (buf[i] && (unsigned char)buf[i] <= ' ') i++;
+        if (buf[i] == '-') return;
+        if (buf[i] == '+') i++;
+        while (buf[i] >= '0' && buf[i] <= '9') {
+            best_ever = best_ever * 10 + buf[i++] - '0';
+            if (best_ever > 9999) best_ever = 9999;
+        }
     }
 }
 
 static void layout_init(struct layout *L, int view)
 {
-    int w = 0;
-    int h = 0;
-
+    int w = 0, h = 0;
+    (void)view;
     rb->lcd_getstringsize((const unsigned char *)"Ag", &w, &h);
-    if (h < 8)
-        h = 8;
+    if (h < 8) h = 8;
     L->ch = h;
-    L->header_h = h + 2;
-    L->grid_y = L->header_h;
-    L->status_y = LCD_HEIGHT - (h + 2);
+    L->header_h = h + 10;
+    L->grid_y = L->header_h + 6;
+    L->status_y = LCD_HEIGHT - (2 * h + 10);
     L->cell_w = LCD_WIDTH / GRID_COLS;
-    if (L->cell_w < 8)
-        L->cell_w = 8;
-    /* fixed, comfortable cells; the grid scrolls instead of shrinking */
-    L->glyph = (view == VIEW_BOTH) ? 20 : 24;
-    L->cell_h = (view == VIEW_BOTH) ? (L->glyph * 2 + 4)
-                                    : (L->glyph + 4);
-    L->rows = (L->status_y - L->grid_y) / L->cell_h;
-    if (L->rows < 1)
-        L->rows = 1;
-    if (L->rows > GRID_ROWS)
-        L->rows = GRID_ROWS;
+    L->rows = (L->status_y - L->grid_y - 4) / 30;
+    if (L->rows < 1) L->rows = 1;
+    if (L->rows > GRID_ROWS) L->rows = GRID_ROWS;
+    L->cell_h = (L->status_y - L->grid_y - 4) / L->rows;
+    L->glyph = 16;
 }
-
-/* Draw one kana from the loaded GNU Unifont, scaled to fit a square box.
- * The font bitmap is column major, one bit per pixel, LSB = top row. */
 static void draw_kana(int x, int y, int size, int script, int idx)
 {
     static unsigned char scaled[KANA_MAX_PX * ((KANA_MAX_PX + 7) / 8)];
@@ -270,119 +317,133 @@ static void puts_centered(int y, const char *s)
     rb->lcd_putsxy((LCD_WIDTH - w) / 2, y, u);
 }
 
-static void draw_header(int quiz)
+static void draw_header(int quiz, int header_h)
 {
-    char right[24];
+    char right[32];
     int w = 0;
     int h = 0;
-    int qn = QUIZ_LEN;
     const unsigned char *u;
 
-    rb->lcd_putsxy(2, 1, (const unsigned char *)(quiz ? "假名测验"
-                                                      : "五十音道场"));
-    if (quiz) {
-        if (q_state != QS_DONE)
-            qn = q_num + 1;
-        rb->snprintf(right, sizeof(right), "Q%d/%d", qn, QUIZ_LEN);
-    } else
-        rb->snprintf(right, sizeof(right), "%s B%d", view_name(view_mode),
-                     best_ever);
+    set_foreground(COLOR_ACCENT);
+    rb->lcd_putsxy(4, 2, (const unsigned char *)(quiz ? "假名测验" : "五十音道场"));
+    if (quiz && q_state == QS_DONE)
+        rb->snprintf(right, sizeof(right), "测验结果");
+    else if (quiz)
+        rb->snprintf(right, sizeof(right), "第%d/%d题", q_num + 1, QUIZ_LEN);
+    else
+        rb->snprintf(right, sizeof(right), "%s %d/%d", view_name(view_mode),
+                     grid_map[sel_row][sel_col] + 1, KANA_COUNT);
     u = (const unsigned char *)right;
     rb->lcd_getstringsize(u, &w, &h);
-    if (w < LCD_WIDTH - 30)
-        rb->lcd_putsxy(LCD_WIDTH - w - 2, 1, u);
+    set_foreground(COLOR_MUTED);
+    if (w < LCD_WIDTH - 72)
+        rb->lcd_putsxy(LCD_WIDTH - w - 4, 2, u);
+    set_foreground(COLOR_EDGE);
+    rb->lcd_hline(0, LCD_WIDTH - 1, header_h);
+    set_foreground(COLOR_TEXT);
 }
-
-static void draw_cell(const struct layout *L, int x, int y, int idx, int view)
+static void draw_cell(const struct layout *L, int x, int y, int idx, int view,
+                      int selected)
 {
-    int content;
-    int top;
-    int gx;
+    int gy = y + (L->cell_h - 16) / 2;
+    int gx = x + 3;
+    int text_w = 0;
+    int text_h = 0;
+    const unsigned char *label = (const unsigned char *)romaji[idx];
 
-    content = (view == VIEW_BOTH) ? (L->glyph * 2) : L->glyph;
-    top = y + (L->cell_h - content) / 2;
-    if (top < y)
-        top = y;
-    gx = x + (L->cell_w - L->glyph) / 2;
-
-    if (view == VIEW_BOTH) {
-        draw_kana(gx, top, L->glyph, SCRIPT_HIRA, idx);
-        draw_kana(gx, top + L->glyph, L->glyph, SCRIPT_KATA, idx);
+    if (selected) {
+        set_foreground(COLOR_SURFACE);
+        rb->lcd_fillrect(x + 1, y + 1, L->cell_w - 2, L->cell_h - 2);
+        set_foreground(COLOR_ACCENT);
+        rb->lcd_drawrect(x + 1, y + 1, L->cell_w - 2, L->cell_h - 2);
     } else {
-        draw_kana(gx, top, L->glyph,
-                  (view == VIEW_KATA) ? SCRIPT_KATA : SCRIPT_HIRA, idx);
+        set_foreground(COLOR_EDGE);
+        rb->lcd_drawrect(x, y, L->cell_w, L->cell_h);
     }
-}
 
+    set_foreground(COLOR_TEXT);
+    if (view == VIEW_BOTH) {
+        draw_kana(gx, gy, 16, SCRIPT_HIRA, idx);
+        draw_kana(gx + 18, gy, 16, SCRIPT_KATA, idx);
+        gx += 36;
+    } else {
+        draw_kana(gx + 2, gy, 16,
+                  (view == VIEW_KATA) ? SCRIPT_KATA : SCRIPT_HIRA, idx);
+        gx += 23;
+    }
+    rb->lcd_getstringsize(label, &text_w, &text_h);
+    if (gx + text_w > x + L->cell_w - 2)
+        gx = x + L->cell_w - text_w - 2;
+    rb->lcd_putsxy(gx, y + (L->cell_h - text_h) / 2, label);
+}
 static void draw_ref_status(const struct layout *L)
 {
-    const unsigned char *u;
-    int w = 0;
-    int h = 0;
-    int idx;
+    char selected[48];
+    int idx = (int)grid_map[sel_row][sel_col];
 
-    idx = (int)grid_map[sel_row][sel_col];
-    rb->lcd_putsxy(3, L->status_y + 2, (const unsigned char *)romaji[idx]);
-
-    u = (const unsigned char *)"选择:切换 长按:测验";
-    rb->lcd_getstringsize(u, &w, &h);
-    if (w > LCD_WIDTH - 40) {
-        u = (const unsigned char *)"选择:切换 长按:测验";
-        rb->lcd_getstringsize(u, &w, &h);
-    }
-    if (w < LCD_WIDTH - 24)
-        rb->lcd_putsxy(LCD_WIDTH - w - 2, L->status_y + 2, u);
+    set_foreground(COLOR_EDGE);
+    rb->lcd_hline(0, LCD_WIDTH - 1, L->status_y - 2);
+    set_foreground(COLOR_ACCENT);
+    rb->snprintf(selected, sizeof(selected), "当前  %s   %s / %s",
+                 romaji[idx], kana_hira[idx], kana_kata[idx]);
+    rb->lcd_putsxy(4, L->status_y, (const unsigned char *)selected);
+    set_foreground(COLOR_MUTED);
+    rb->lcd_putsxy(4, L->status_y + L->ch + 1,
+                   (const unsigned char *)"滚轮选音 中键切表 播放测验 菜单帮助");
+    set_foreground(COLOR_TEXT);
 }
-
 static void draw_reference(void)
 {
     struct layout L;
-    int rr, r, c, idx, x, y;
-    int max_top;
+    int r, c, idx, x, y;
 
     rb->lcd_set_drawmode(DRMODE_SOLID);
     setup_colors();
     rb->lcd_clear_display();
     layout_init(&L, view_mode);
-    draw_header(0);
+    draw_header(0, L.header_h);
 
-    rb->lcd_hline(0, LCD_WIDTH - 1, L.header_h - 1);
-
-    /* keep the cursor inside the scrolled window */
-    max_top = GRID_ROWS - L.rows;
-    if (max_top < 0)
-        max_top = 0;
-    if (sel_row < top_row)
-        top_row = sel_row;
-    if (sel_row >= top_row + L.rows)
-        top_row = sel_row - L.rows + 1;
-    if (top_row > max_top)
-        top_row = max_top;
-    if (top_row < 0)
-        top_row = 0;
-
-    for (rr = 0; rr < L.rows && top_row + rr < GRID_ROWS; rr++) {
-        r = top_row + rr;
+    if (sel_row < top_row) top_row = sel_row;
+    if (sel_row >= top_row + L.rows) top_row = sel_row - L.rows + 1;
+    for (r = top_row; r < top_row + L.rows && r < GRID_ROWS; r++) {
         for (c = 0; c < GRID_COLS; c++) {
             idx = (int)grid_map[r][c];
             if (idx < 0)
                 continue;
             x = c * L.cell_w;
-            y = L.grid_y + rr * L.cell_h;
-            if (r == sel_row && c == sel_col) {
-                rb->lcd_set_drawmode(DRMODE_COMPLEMENT);
-                rb->lcd_fillrect(x + 1, y + 1,
-                                 L.cell_w - 2, L.cell_h - 2);
-                draw_cell(&L, x, y, idx, view_mode);
-                rb->lcd_set_drawmode(DRMODE_SOLID);
-            } else {
-                draw_cell(&L, x, y, idx, view_mode);
-            }
+            y = L.grid_y + (r - top_row) * L.cell_h;
+            draw_cell(&L, x, y, idx, view_mode,
+                      r == sel_row && c == sel_col);
         }
     }
-    rb->lcd_drawrect(0, L.grid_y, LCD_WIDTH, L.rows * L.cell_h);
-    rb->lcd_hline(0, LCD_WIDTH - 1, L.status_y - 1);
+    set_foreground(COLOR_EDGE);
+    rb->lcd_drawrect(0, L.grid_y, LCD_WIDTH, L.cell_h * L.rows);
     draw_ref_status(&L);
+    rb->lcd_update();
+}
+static void draw_help(void)
+{
+    struct layout L;
+    int i, y;
+    static const char *const lines[] = {
+        "滚轮：逐个选音 / 选择答案",
+        "中键：切换字表 / 确认答案",
+        "长按中键或播放：开始十题测验",
+        "播放：确认 / 下一题 / 再练",
+        "MENU：返回字表 / 关闭帮助",
+        "长按 MENU：退出；成绩自动保存"
+    };
+    setup_colors();
+    rb->lcd_clear_display();
+    layout_init(&L, view_mode);
+    set_foreground(COLOR_ACCENT);
+    rb->lcd_putsxy(6, 4, (const unsigned char *)"操作帮助");
+    set_foreground(COLOR_EDGE);
+    rb->lcd_hline(0, LCD_WIDTH - 1, L.header_h);
+    set_foreground(COLOR_TEXT);
+    y = L.header_h + 12;
+    for (i = 0; i < (int)ARRAYLEN(lines); i++, y += L.ch + 10)
+        rb->lcd_putsxy(8, y, (const unsigned char *)lines[i]);
     rb->lcd_update();
 }
 
@@ -390,10 +451,7 @@ static void draw_quiz(void)
 {
     struct layout L;
     int cw, chh, area_y, big, big_y;
-    int ty;
-    int i, x, y;
-    int w = 0;
-    int h = 0;
+    int i, x, y, w = 0, h = 0;
     char buf[48];
     const unsigned char *u;
 
@@ -401,83 +459,77 @@ static void draw_quiz(void)
     setup_colors();
     rb->lcd_clear_display();
     layout_init(&L, VIEW_HIRA);
-    draw_header(1);
-    rb->lcd_hline(0, LCD_WIDTH - 1, L.header_h - 1);
+    draw_header(1, L.header_h);
 
     if (q_state == QS_DONE) {
-        ty = L.header_h + 6;
-        rb->snprintf(buf, sizeof(buf), "测验完成");
-        puts_centered(ty, buf);
-        ty += L.ch + 6;
+        set_foreground(COLOR_ACCENT);
+        puts_centered(L.header_h + 12, "测验完成");
+        set_foreground(COLOR_TEXT);
         rb->snprintf(buf, sizeof(buf), "得分 %d / %d", q_score, QUIZ_LEN);
-        puts_centered(ty, buf);
-        ty += L.ch + 6;
-        rb->snprintf(buf, sizeof(buf), "正确率 %d%%",
-                     q_score * 100 / QUIZ_LEN);
-        puts_centered(ty, buf);
-        ty += L.ch + 6;
-        rb->snprintf(buf, sizeof(buf), "最佳连击 %d", q_best_streak);
-        puts_centered(ty, buf);
-        ty += L.ch + 6;
-        rb->snprintf(buf, sizeof(buf), "历史最佳 %d", best_ever);
-        puts_centered(ty, buf);
-        ty += L.ch + 10;
-        puts_centered(ty, "选择:再来 上:图表");
+        puts_centered(L.header_h + 44, buf);
+        rb->snprintf(buf, sizeof(buf), "正确率 %d%%", q_score * 10);
+        puts_centered(L.header_h + 70, buf);
+        rb->snprintf(buf, sizeof(buf), "最佳连击 %d   历史最高 %d", q_best_streak, best_ever);
+        puts_centered(L.header_h + 96, buf);
+        set_foreground(COLOR_EDGE);
+        rb->lcd_hline(8, LCD_WIDTH - 9, L.status_y - 2);
+        set_foreground(COLOR_MUTED);
+        puts_centered(L.status_y, "中键 / 播放：再来十题");
+        puts_centered(L.status_y + L.ch + 1, "MENU：返回字表  长按 MENU：退出");
         rb->lcd_update();
         return;
     }
 
-    cw = (LCD_WIDTH - 8) / 2;
-    chh = L.ch + 8;
-    area_y = L.status_y - (2 * chh + 6);
-    if (area_y < L.header_h + 40)
-        area_y = L.header_h + 40;
-    big = area_y - L.header_h - 6;
-    if (big > 96)
-        big = 96;
-    if (big < 24)
-        big = 24;
+    cw = (LCD_WIDTH - 12) / 2;
+    chh = L.ch + 6;
+    area_y = L.status_y - (2 * chh + 7);
+    big = area_y - L.header_h - 8;
+    if (big > 96) big = 96;
+    if (big < 24) big = 24;
     big_y = L.header_h + (area_y - L.header_h - big) / 2;
-    if (big_y < L.header_h + 2)
-        big_y = L.header_h + 2;
-
+    if (big_y < L.header_h + 2) big_y = L.header_h + 2;
     draw_kana((LCD_WIDTH - big) / 2, big_y, big, quiz_script, q_kana);
 
     if (q_state == QS_QUESTION) {
         for (i = 0; i < 4; i++) {
-            x = 4 + (i % 2) * (LCD_WIDTH / 2);
-            y = area_y + (i / 2) * (chh + 4);
-            rb->lcd_drawrect(x, y, cw, chh);
+            x = 4 + (i % 2) * (cw + 4);
+            y = area_y + (i / 2) * (chh + 3);
             if (i == q_slot) {
-                rb->lcd_set_drawmode(DRMODE_COMPLEMENT);
-                rb->lcd_fillrect(x + 1, y + 1, cw - 2, chh - 2);
+                set_foreground(COLOR_SURFACE);
+                rb->lcd_fillrect(x, y, cw, chh);
+                set_foreground(COLOR_ACCENT);
+                rb->lcd_drawrect(x, y, cw, chh);
+            } else {
+                set_foreground(COLOR_EDGE);
+                rb->lcd_drawrect(x, y, cw, chh);
             }
+            set_foreground(COLOR_TEXT);
             rb->snprintf(buf, sizeof(buf), "%s", romaji[q_choices[i]]);
             rb->lcd_getstringsize((const unsigned char *)buf, &w, &h);
             rb->lcd_putsxy(x + (cw - w) / 2, y + (chh - h) / 2,
                            (const unsigned char *)buf);
-            rb->lcd_set_drawmode(DRMODE_SOLID);
         }
     } else {
-        rb->snprintf(buf, sizeof(buf), "= %s", romaji[q_kana]);
-        rb->lcd_getstringsize((const unsigned char *)buf, &w, &h);
-        if (big_y + big + 2 + h < area_y)
-            rb->lcd_putsxy((LCD_WIDTH - w) / 2, big_y + big + 2,
-                           (const unsigned char *)buf);
-        u = (const unsigned char *)(q_last_right ? "正确!" : "错误");
-        rb->lcd_putsxy(4, area_y, u);
-        rb->snprintf(buf, sizeof(buf), "答案: %s", romaji[q_kana]);
-        rb->lcd_putsxy(4, area_y + L.ch + 3, (const unsigned char *)buf);
-        rb->lcd_putsxy(4, area_y + 2 * (L.ch + 3),
-                       (const unsigned char *)"选择:下一题");
+        set_foreground(q_last_right ? COLOR_GOOD : COLOR_BAD);
+        u = (const unsigned char *)(q_last_right ? "正确！" : "答错了");
+        rb->lcd_putsxy(5, area_y + 1, u);
+        set_foreground(COLOR_TEXT);
+        rb->snprintf(buf, sizeof(buf), "%s  =  %s",
+                     quiz_script == SCRIPT_KATA ? kana_kata[q_kana] : kana_hira[q_kana],
+                     romaji[q_kana]);
+        rb->lcd_putsxy(5, area_y + L.ch + 3, (const unsigned char *)buf);
     }
 
-    rb->lcd_hline(0, LCD_WIDTH - 1, L.status_y - 1);
-    rb->snprintf(buf, sizeof(buf), "得分 %d  连击 %d", q_score, q_streak);
-    rb->lcd_putsxy(3, L.status_y + 2, (const unsigned char *)buf);
+    set_foreground(COLOR_EDGE);
+    rb->lcd_hline(0, LCD_WIDTH - 1, L.status_y - 2);
+    set_foreground(COLOR_TEXT);
+    rb->snprintf(buf, sizeof(buf), "得分 %d    连击 %d", q_score, q_streak);
+    rb->lcd_putsxy(4, L.status_y, (const unsigned char *)buf);
+    set_foreground(COLOR_MUTED);
+    rb->lcd_putsxy(4, L.status_y + L.ch + 1,
+                   (const unsigned char *)(q_state == QS_FEEDBACK ? "中键 / PLAY：下一题" : "滚轮选项  中键 / PLAY：确认"));
     rb->lcd_update();
 }
-
 static void ref_move(int dr, int dc)
 {
     int r = sel_row;
@@ -511,6 +563,17 @@ static void ref_move(int dr, int dc)
     }
 }
 
+/* The wheel visits all 46 cells, including the sparse ya/wa rows. */
+static void ref_move_linear(int step)
+{
+    int n = sel_row * GRID_COLS + sel_col;
+    do {
+        n = (n + step + GRID_ROWS * GRID_COLS) % (GRID_ROWS * GRID_COLS);
+    } while (grid_map[n / GRID_COLS][n % GRID_COLS] < 0);
+    sel_row = n / GRID_COLS;
+    sel_col = n % GRID_COLS;
+}
+
 static void ref_cycle_view(void)
 {
     view_mode++;
@@ -522,46 +585,47 @@ static void quiz_new_question(void)
 {
     int i, j, t, v, dup;
 
-    q_kana = (int)(rb->rand() % KANA_COUNT);
+    q_kana = q_order[q_num];
     q_choices[0] = q_kana;
     for (i = 1; i < 4; i++) {
         do {
             v = (int)(rb->rand() % KANA_COUNT);
             dup = 0;
-            for (j = 0; j < i; j++) {
+            for (j = 0; j < i; j++)
                 if (q_choices[j] == v)
                     dup = 1;
-            }
         } while (dup);
         q_choices[i] = v;
     }
     for (i = 3; i > 0; i--) {
         j = (int)(rb->rand() % (i + 1));
-        t = q_choices[i];
-        q_choices[i] = q_choices[j];
-        q_choices[j] = t;
+        t = q_choices[i]; q_choices[i] = q_choices[j]; q_choices[j] = t;
     }
     q_correct_slot = 0;
-    for (i = 0; i < 4; i++) {
+    for (i = 0; i < 4; i++)
         if (q_choices[i] == q_kana)
             q_correct_slot = i;
-    }
     q_slot = 0;
     q_state = QS_QUESTION;
 }
-
 static void quiz_start(void)
 {
+    int i, j, t;
     quiz_active = 1;
+    help_active = 0;
     quiz_script = (view_mode == VIEW_KATA) ? SCRIPT_KATA : SCRIPT_HIRA;
     q_num = 0;
     q_score = 0;
     q_streak = 0;
     q_best_streak = 0;
+    for (i = 0; i < KANA_COUNT; i++) q_order[i] = i;
+    for (i = KANA_COUNT - 1; i > 0; i--) {
+        j = (int)(rb->rand() % (i + 1));
+        t = q_order[i]; q_order[i] = q_order[j]; q_order[j] = t;
+    }
     quiz_new_question();
     draw_quiz();
 }
-
 static void quiz_answer(void)
 {
     if (q_slot == q_correct_slot) {
@@ -601,133 +665,140 @@ static void quiz_handle(int act)
     if (q_state == QS_QUESTION) {
         next = q_slot;
         switch (act) {
-        case PLA_LEFT:
-        case PLA_LEFT_REPEAT:
-        case PLA_UP:
-        case PLA_UP_REPEAT:
-            next = q_slot - 1;
-            break;
-        case PLA_RIGHT:
-        case PLA_RIGHT_REPEAT:
-        case PLA_DOWN:
-        case PLA_DOWN_REPEAT:
-            next = q_slot + 1;
-            break;
+        case PLA_LEFT: case PLA_LEFT_REPEAT: case PLA_UP: case PLA_UP_REPEAT:
 #ifdef HAVE_SCROLLWHEEL
-        case PLA_SCROLL_FWD:
-        case PLA_SCROLL_FWD_REPEAT:
-            next = q_slot + 1;
-            break;
-        case PLA_SCROLL_BACK:
-        case PLA_SCROLL_BACK_REPEAT:
-            next = q_slot - 1;
-            break;
+        case PLA_SCROLL_BACK: case PLA_SCROLL_BACK_REPEAT:
 #endif
-        case PLA_SELECT:
-            quiz_answer();
-            return;
-        default:
-            return;
+            next = q_slot - 1; break;
+        case PLA_RIGHT: case PLA_RIGHT_REPEAT: case PLA_DOWN: case PLA_DOWN_REPEAT:
+#ifdef HAVE_SCROLLWHEEL
+        case PLA_SCROLL_FWD: case PLA_SCROLL_FWD_REPEAT:
+#endif
+            next = q_slot + 1; break;
+        case PLA_SELECT: case KANA_ACTION_PLAY:
+            quiz_answer(); return;
+        default: return;
         }
-        if (next < 0)
-            next = 3;
-        if (next > 3)
-            next = 0;
-        if (next != q_slot) {
-            q_slot = next;
-            draw_quiz();
-        }
+        if (next < 0) next = 3;
+        if (next > 3) next = 0;
+        if (next != q_slot) { q_slot = next; draw_quiz(); }
     } else if (q_state == QS_FEEDBACK) {
-        if (act == PLA_SELECT)
+        if (act == PLA_SELECT || act == KANA_ACTION_PLAY)
             quiz_advance();
-    } else {
-        if (act == PLA_SELECT) {
-            quiz_start();
-        } else if (act == PLA_UP || act == PLA_UP_REPEAT) {
-            quiz_active = 0;
-            draw_reference();
-        }
+    } else if (act == PLA_SELECT || act == KANA_ACTION_PLAY) {
+        quiz_start();
+    } else if (act == PLA_UP || act == PLA_UP_REPEAT
+#ifdef HAVE_SCROLLWHEEL
+               || act == PLA_SCROLL_BACK || act == PLA_SCROLL_BACK_REPEAT
+#endif
+               ) {
+        quiz_active = 0;
+        draw_reference();
     }
 }
-
 static void ref_handle(int act)
 {
-    switch (act) {
-    case PLA_UP:
-    case PLA_UP_REPEAT:
-        ref_move(-1, 0);
-        draw_reference();
-        break;
-    case PLA_DOWN:
-    case PLA_DOWN_REPEAT:
-        ref_move(1, 0);
-        draw_reference();
-        break;
-    case PLA_LEFT:
-    case PLA_LEFT_REPEAT:
-        ref_move(0, -1);
-        draw_reference();
-        break;
-    case PLA_RIGHT:
-    case PLA_RIGHT_REPEAT:
-        ref_move(0, 1);
-        draw_reference();
-        break;
-#ifdef HAVE_SCROLLWHEEL
-    case PLA_SCROLL_FWD:
-    case PLA_SCROLL_FWD_REPEAT:
-        ref_move(1, 0);
-        draw_reference();
-        break;
-    case PLA_SCROLL_BACK:
-    case PLA_SCROLL_BACK_REPEAT:
-        ref_move(-1, 0);
-        draw_reference();
-        break;
-#endif
-    case PLA_SELECT_REL:
-        /* a short tap cycles hiragana -> katakana -> both */
-        ref_cycle_view();
-        draw_reference();
-        break;
-    case PLA_SELECT_REPEAT:
-        /* a long press starts the quiz */
+    if (help_active) {
+        if (act == KANA_ACTION_HELP || act == PLA_SELECT_REL || act == PLA_CANCEL) {
+            help_active = 0;
+            draw_reference();
+        }
+        return;
+    }
+    if (act == KANA_ACTION_HELP) {
+        help_active = 1;
+        draw_help();
+        return;
+    }
+    if (act == KANA_ACTION_PLAY) {
         quiz_start();
-        break;
-    default:
-        break;
+        return;
+    }
+    switch (act) {
+    case PLA_UP: case PLA_UP_REPEAT: ref_move(-1, 0); draw_reference(); break;
+    case PLA_DOWN: case PLA_DOWN_REPEAT: ref_move(1, 0); draw_reference(); break;
+    case PLA_LEFT: case PLA_LEFT_REPEAT: ref_move(0, -1); draw_reference(); break;
+    case PLA_RIGHT: case PLA_RIGHT_REPEAT: ref_move(0, 1); draw_reference(); break;
+#ifdef HAVE_SCROLLWHEEL
+    case PLA_SCROLL_FWD: case PLA_SCROLL_FWD_REPEAT: ref_move_linear(1); draw_reference(); break;
+    case PLA_SCROLL_BACK: case PLA_SCROLL_BACK_REPEAT: ref_move_linear(-1); draw_reference(); break;
+#endif
+    case PLA_SELECT_REL: ref_cycle_view(); draw_reference(); break;
+    case PLA_SELECT_REPEAT: quiz_start(); break;
+    default: break;
     }
 }
-
 enum plugin_status plugin_start(const void *parameter)
 {
     int act;
     int font_id;
+    int previous_font;
+    struct viewport *previous_viewport;
+#ifdef HAVE_LCD_COLOR
+    fb_data *previous_backdrop;
+#endif
+    enum plugin_status result = PLUGIN_OK;
 
     (void)parameter;
-
+    saved_foreground = rb->lcd_get_foreground();
+    saved_background = rb->lcd_get_background();
+    previous_viewport = rb->lcd_set_viewport(NULL);
+    previous_font = previous_viewport ? previous_viewport->font : FONT_UI;
+#ifdef HAVE_LCD_COLOR
+    previous_backdrop = rb->lcd_get_backdrop();
+    rb->lcd_set_backdrop(NULL);
+#endif
     font_id = rb_cjk_load();
-    kana_font = (font_id >= 0) ? font_id : FONT_UI;
+    if (font_id < 0) {
+        rb->splash(2 * HZ, "Install 16-GNU-Unifont.fnt");
+        result = PLUGIN_ERROR;
+        goto cleanup;
+    }
+    kana_font = font_id;
     load_best();
     rb->button_clear_queue();
-    /* otherwise every session asks the same questions */
     rb->srand((unsigned int)*rb->current_tick);
     sel_row = 0;
     sel_col = 0;
+    top_row = 0;
     quiz_active = 0;
+    help_active = 0;
     draw_reference();
 
     while (1) {
         act = pluginlib_getaction(TIMEOUT_BLOCK, plugin_contexts,
                                   ARRAYLEN(plugin_contexts));
-        if (act == PLA_EXIT || act == PLA_CANCEL) {
-            rb_cjk_unload(font_id);
-            return PLUGIN_OK;
+        if (rb->default_event_handler(act) == SYS_USB_CONNECTED) {
+            result = PLUGIN_USB_CONNECTED;
+            break;
         }
-
+        if (act == PLA_EXIT) break;
+        if (act == KANA_ACTION_HELP || act == PLA_CANCEL) {
+            if (help_active) {
+                help_active = 0;
+                draw_reference();
+            } else if (quiz_active) {
+                quiz_active = 0;
+                draw_reference();
+            } else if (act == KANA_ACTION_HELP) {
+                help_active = 1;
+                draw_help();
+            } else break;
+            continue;
+        }
         if (quiz_active)
             quiz_handle(act);
         else
             ref_handle(act);
     }
+
+cleanup:
+    rb_cjk_unload(font_id);
+    rb->lcd_set_viewport(previous_viewport);
+    rb->lcd_setfont(previous_font);
+    restore_colors();
+#ifdef HAVE_LCD_COLOR
+    rb->lcd_set_backdrop(previous_backdrop);
+#endif
+    return result;
 }

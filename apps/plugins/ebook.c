@@ -42,6 +42,10 @@ static char current_file[MAX_PATH];
 static int file_size = 0;
 static int font_height, font_width;
 static int lines_per_screen = 0;
+static int reader_first_line = 2;
+static int reader_status_line = 0;
+static int reader_margin_x = 4;
+static int reader_content_width = 0;
 
 /* 书签 */
 static int bookmarks[MAX_BOOKMARKS];
@@ -254,9 +258,12 @@ static void save_global_settings(void)
 /* ---------- 辅助函数 ---------- */
 static const char* get_battery_icon(void)
 {
-    static char batt_str[10];
+    static char batt_str[16];
     int percent = rb->battery_level();
-    rb->snprintf(batt_str, sizeof(batt_str), "[%d%%]=", percent);
+    if (percent < 0)
+        rb->snprintf(batt_str, sizeof(batt_str), "BAT --");
+    else
+        rb->snprintf(batt_str, sizeof(batt_str), "BAT %d%%", percent);
     return batt_str;
 }
 
@@ -295,64 +302,224 @@ static int get_file_size(int fd)
     return (int)size;
 }
 
+/* Reserve consistent header/footer rows on every supported LCD size. */
+static void setup_reader_layout(void)
+{
+    reader_margin_x = (LCD_WIDTH >= 240) ? 8 : 4;
+    reader_content_width = LCD_WIDTH - 2 * reader_margin_x;
+    if (reader_content_width < 1)
+        reader_content_width = LCD_WIDTH;
+
+    if (lines_per_screen >= 12) {
+        reader_first_line = 2;
+        reader_status_line = lines_per_screen - 3;
+    } else if (lines_per_screen >= 6) {
+        reader_first_line = 2;
+        reader_status_line = lines_per_screen - 2;
+    } else {
+        reader_first_line = 1;
+        reader_status_line = lines_per_screen - 1;
+    }
+}
+
+static int current_chapter_index(int offset)
+{
+    int found = -1;
+    for (int i = 0; i < chapter_count; i++) {
+        if (chapter_offsets[i] <= offset)
+            found = i;
+        else
+            break;
+    }
+    return found;
+}
+
+static void draw_reader_header(int offset)
+{
+    int chapter = current_chapter_index(offset);
+    int width, height;
+    long tick = *rb->current_tick;
+    char title[64];
+    const char *battery = get_battery_icon();
+
+    if (tick - last_toggle_tick >= HZ * 5) {
+        last_toggle_tick = tick;
+        show_mem = !show_mem;
+    }
+    if (show_mem)
+        rb->snprintf(title, sizeof(title), "内存:%dKB", (int)(render_buf_size / 1024));
+    else
+        format_filename_short(current_file, title, sizeof(title));
+
+    rb->lcd_puts(0, 0, (const unsigned char *)title);
+    rb->font_getstringsize((const unsigned char *)battery, &width, &height, FONT_UI);
+    if (LCD_WIDTH - width >= 0)
+        rb->lcd_puts((LCD_WIDTH - width) / font_width, 0,
+                     (const unsigned char *)battery);
+
+    if (reader_first_line > 1) {
+        if (chapter >= 0)
+            rb->lcd_puts_scroll(0, 1,
+                                (const unsigned char *)chapter_titles[chapter]);
+        rb->lcd_hline(reader_margin_x, LCD_WIDTH - reader_margin_x - 1,
+                      reader_first_line * font_height - 1);
+    }
+}
+
+static void draw_reader_footer(int offset)
+{
+    int percent = 0;
+    char status[48];
+    const char *hint = (LCD_WIDTH >= 240) ?
+        "L/R翻页 MENU菜单 PLAY书签" : "L/R翻页 MENU菜单";
+    int bar_width = LCD_WIDTH - 2 * reader_margin_x;
+    int bar_y = LCD_HEIGHT - 4;
+
+    if (file_size > 0) {
+        if (file_size > 10000)
+            percent = offset / (file_size / 100);
+        else
+            percent = (offset * 100) / file_size;
+        if (percent > 100)
+            percent = 100;
+    }
+    rb->snprintf(status, sizeof(status), "%d%%  %dB", percent, offset);
+    if (reader_status_line < lines_per_screen &&
+        reader_status_line * font_height + font_height <= LCD_HEIGHT)
+        rb->lcd_putsxy(reader_margin_x, reader_status_line * font_height,
+                       (const unsigned char *)status);
+
+    if (reader_status_line + 1 < lines_per_screen &&
+        (reader_status_line + 2) * font_height <= LCD_HEIGHT)
+        rb->lcd_putsxy(reader_margin_x, (reader_status_line + 1) * font_height,
+                       (const unsigned char *)hint);
+
+    if (bar_width > 4 && bar_y > 0) {
+        int fill_width;
+        rb->lcd_drawrect(reader_margin_x, bar_y, bar_width, 3);
+        fill_width = (bar_width - 2) * percent / 100;
+        if (fill_width > 0)
+            rb->lcd_fillrect(reader_margin_x + 1, bar_y + 1, fill_width, 1);
+    }
+}
+
 /* ============================================================
    核心渲染与邻页计算
    ============================================================ */
 
-static int compute_prev_offset(int start_offset)
-{
-    if (start_offset <= 0) return -1;
+static int compute_next_offset(int start_offset);
 
-    int fd = rb->open(current_file, O_RDONLY);
+/* offset 之前最近的行首（换行之后的位置）；没有则返回 -1。 */
+static int prev_line_start(int offset)
+{
+    int span = (int)render_buf_size - 1;
+    int base, fd, n, i;
+
+    if (offset <= 0) return -1;
+    if (span > 1024) span = 1024;
+    if (span < 64) span = 64;
+    base = offset - span;
+    if (base < 0) base = 0;
+
+    fd = rb->open(current_file, O_RDONLY);
     if (fd < 0) {
-        LOG_ERROR("compute_prev_offset: cannot open %s", current_file);
+        LOG_ERROR("prev_line_start: cannot open %s", current_file);
         return -1;
     }
+    if (rb->lseek(fd, base, SEEK_SET) < 0) {
+        rb->close(fd);
+        return -1;
+    }
+    n = (int)rb->read(fd, render_buffer, span);
+    rb->close(fd);
+    if (n <= 0) return -1;
 
-    int search_offset = start_offset - 1;
-    int newline_count = 0;
-    int target_newlines = lines_per_screen;
-    if (target_newlines < 5) target_newlines = 5;
-    char ch;
-    int found_offset = -1;
+    i = (offset - base) - 1;
+    if (i >= n) i = n - 1;
+    while (i >= 0) {
+        unsigned char c = (unsigned char)render_buffer[i];
+        int at, lo;
 
-    while (search_offset > 0) {
-        if (rb->lseek(fd, search_offset, SEEK_SET) < 0) break;
-        ssize_t n = rb->read(fd, &ch, 1);
-        if (n != 1) break;
-        if (ch == '\n' || ch == '\r') {
-            newline_count++;
-            if (newline_count >= target_newlines) {
-                int candidate = search_offset + 1;
-                if (candidate < start_offset) {
-                    while (candidate < start_offset) {
-                        unsigned char c;
-                        if (rb->lseek(fd, candidate, SEEK_SET) < 0) break;
-                        if (rb->read(fd, &c, 1) != 1) break;
-                        if ((c & 0xC0) != 0x80) break;
-                        candidate++;
-                    }
-                    if (candidate < start_offset) {
-                        found_offset = candidate;
-                        break;
-                    }
-                }
-                search_offset = search_offset - 1;
-                newline_count = 0;
-                continue;
+        if (c != '\n' && c != '\r') { i--; continue; }
+
+        at = base + i + 1;
+        /* CRLF / LFCR 只是一个换行 */
+        if (i + 1 < n) {
+            unsigned char d = (unsigned char)render_buffer[i + 1];
+            if (d != c && (d == '\n' || d == '\r')) at++;
+        }
+        if (at < offset) return at;
+
+        /* at == offset：该处本身是行首，继续往前找 */
+        lo = i;
+        if (i > 0) {
+            unsigned char p = (unsigned char)render_buffer[i - 1];
+            if (p != c && (p == '\n' || p == '\r')) lo = i - 1;
+        }
+        i = lo - 1;
+    }
+    return -1;
+}
+
+/* 从已知页首 from 向前链接，返回 start_offset 之前最后一页的起点。
+   排版只有从真实页首开始才与整文件一致，所以起点必须是页首。 */
+static int chain_prev_from(int from, int start_offset, int max_steps)
+{
+    int best = from;
+    int next, steps;
+
+    if (from >= start_offset) return -1;
+
+    next = compute_next_offset(from);
+    for (steps = 0; steps < max_steps; steps++) {
+        if (next <= best) return -1;          /* 没有前进，说明到不了 */
+        if (next >= start_offset) return best; /* 正好走到目标页的前一页 */
+        best = next;
+        cache_add_offset(best);               /* 沿途页首顺手预热缓存 */
+        next = compute_next_offset(next);
+    }
+    return -1;                                /* 步数不够，不猜 */
+}
+
+static int compute_prev_offset(int start_offset)
+{
+    int idx, from, best;
+
+    if (start_offset <= 0) return -1;
+
+    /* 缓存里只有真实页首，命中时通常一步就够 */
+    idx = cache_find_prev(start_offset);
+    if (idx >= 0) {
+        from = page_offsets[idx];
+        if (from >= 0 && from < start_offset) {
+            best = chain_prev_from(from, start_offset, 8);
+            if (best >= 0 && best < start_offset) {
+                LOG_INFO("compute_prev_offset: %d -> %d (cached from %d)",
+                         start_offset, best, from);
+                return best;
             }
         }
-        search_offset--;
     }
-    rb->close(fd);
 
-    if (found_offset == -1) found_offset = 0;
-    LOG_INFO("compute_prev_offset: start=%d -> prev=%d (newlines=%d)", start_offset, found_offset, newline_count);
-    return found_offset;
+    /* 缓存未命中：从文件头（必然是页首）重新链接 */
+    best = chain_prev_from(0, start_offset, 600);
+    if (best >= 0 && best < start_offset) {
+        LOG_INFO("compute_prev_offset: %d -> %d (from file start)",
+                 start_offset, best);
+        return best;
+    }
+
+    /* 兜底：至少退回上一行首，绝不原地不动 */
+    best = prev_line_start(start_offset);
+    LOG_WARN("compute_prev_offset: %d -> %d (fallback line start)",
+             start_offset, best);
+    return best;
 }
 
 static int compute_next_offset(int start_offset)
 {
+    ssize_t bytes_read;
+
     if (start_offset >= file_size) return -1;
 
     int fd = rb->open(current_file, O_RDONLY);
@@ -362,7 +529,12 @@ static int compute_next_offset(int start_offset)
     }
 
     rb->lseek(fd, start_offset, SEEK_SET);
-    ssize_t bytes_read = rb->read(fd, render_buffer, render_buf_size - 1);
+    /* 一屏最多约 6KB，按页读取即可，避免每步读满整个渲染缓冲 */
+    {
+        size_t want = render_buf_size - 1;
+        if (want > 6144) want = 6144;
+        bytes_read = rb->read(fd, render_buffer, want);
+    }
     if (bytes_read <= 0) {
         rb->close(fd);
         LOG_WARN("compute_next_offset: no data at offset %d", start_offset);
@@ -382,12 +554,12 @@ static int compute_next_offset(int start_offset)
 
     char *p = render_buffer + safe_start;
     char *end_ptr = render_buffer + bytes_read;
-    int line_y = 1;
+    int line_y = reader_first_line;
     char line_buf[256];
     int line_buf_len = 0;
     int next_offset_candidate = start_offset + safe_start;
 
-    while (line_y < lines_per_screen - 1 && p < end_ptr) {
+    while (line_y < reader_status_line && p < end_ptr) {
         unsigned char c = (unsigned char)*p;
         if (c == '\n' || c == '\r') {
             line_y++;
@@ -413,10 +585,10 @@ static int compute_next_offset(int start_offset)
             measure = temp_buf + 5;
         rb->font_getstringsize((const unsigned char *)measure, &w_line, &h_line, FONT_UI);
 
-        if (w_line >= LCD_WIDTH) {
+        if (w_line > reader_content_width) {
             if (line_buf_len > 0) {
                 line_y++;
-                if (line_y >= lines_per_screen - 1) break;
+                if (line_y >= reader_status_line) break;
                 line_buf_len = 0;
                 continue;
             } else {
@@ -462,13 +634,14 @@ static void emit_text_line(const char *text, int len, int y)
         int w = 0, h = 0;
 
         rb->font_getstringsize((const unsigned char *)body, &w, &h, FONT_UI);
-        if (w > 0 && w <= LCD_WIDTH) {
+        if (w > 0 && w <= reader_content_width) {
             int x = (LCD_WIDTH - w) / 2;
-            if (x < 0)
-                x = 0;
+            if (x < reader_margin_x)
+                x = reader_margin_x;
             rb->lcd_putsxy(x, y * font_height, (const unsigned char *)body);
         } else {
-            rb->lcd_puts(0, y, (const unsigned char *)body);   /* 太宽则不居中 */
+            rb->lcd_putsxy(reader_margin_x, y * font_height,
+                           (const unsigned char *)body);   /* 太宽则不居中 */
         }
         return;
     }
@@ -494,12 +667,14 @@ static void emit_text_line(const char *text, int len, int y)
                     slash--;
                 rb->snprintf(line_buf_placeholder, sizeof(line_buf_placeholder),
                              "[图片: %.60s]", slash);
-                rb->lcd_puts(0, y, (const unsigned char *)line_buf_placeholder);
+                rb->lcd_putsxy(reader_margin_x, y * font_height,
+                               (const unsigned char *)line_buf_placeholder);
             }
             return;
         }
     }
-    rb->lcd_puts(0, y, (const unsigned char *)text);
+    rb->lcd_putsxy(reader_margin_x, y * font_height,
+                   (const unsigned char *)text);
 }
 
 static void render_page(int offset)
@@ -540,30 +715,12 @@ static void render_page(int offset)
 
     page_image_path[0] = '\0';
 
-    long tick = *rb->current_tick;
-    if (tick - last_toggle_tick >= HZ * 5) {
-        last_toggle_tick = tick;
-        show_mem = !show_mem;
-    }
-    char left_text[32];
-    if (show_mem) {
-        rb->snprintf(left_text, sizeof(left_text), "内存:%dKB", (int)(render_buf_size/1024));
-    } else {
-        format_filename_short(current_file, left_text, sizeof(left_text));
-    }
-    rb->lcd_puts(0, 0, (const unsigned char *)left_text);
-
-    const char *batt = get_battery_icon();
-    int w_batt, h;
-    rb->font_getstringsize((const unsigned char *)batt, &w_batt, &h, FONT_UI);
-    int max_x = LCD_WIDTH - w_batt;
-    if (max_x >= 0) rb->lcd_puts(max_x / font_width, 0, (const unsigned char *)batt);
-
-    int line_y = 1;
+    draw_reader_header(offset);
+    int line_y = reader_first_line;
     char line_buf[256];
     int line_buf_len = 0;
 
-    while (line_y < lines_per_screen - 1 && p < end_ptr) {
+    while (line_y < reader_status_line && p < end_ptr) {
         unsigned char c = (unsigned char)*p;
         if (c == '\n' || c == '\r') {
             if (line_buf_len > 0) {
@@ -594,13 +751,13 @@ static void render_page(int offset)
             measure = temp_buf + 5;
         rb->font_getstringsize((const unsigned char *)measure, &w_line, &h_line, FONT_UI);
 
-        if (w_line >= LCD_WIDTH) {
+        if (w_line > reader_content_width) {
             if (line_buf_len > 0) {
                 line_buf[line_buf_len] = '\0';
                 emit_text_line(line_buf, line_buf_len, line_y);
                 line_buf_len = 0;
                 line_y++;
-                if (line_y >= lines_per_screen - 1) break;
+                if (line_y >= reader_status_line) break;
                 continue;
             } else {
                 if (line_buf_len + char_bytes < 250) {
@@ -619,20 +776,11 @@ static void render_page(int offset)
         p += char_bytes;
     }
 
-    if (line_buf_len > 0) {
+    if (line_buf_len > 0 && line_y < reader_status_line) {
         line_buf[line_buf_len] = '\0';
         emit_text_line(line_buf, line_buf_len, line_y);
     }
-
-    int percent = (file_size > 0) ? (offset * 100) / file_size : 0;
-    char status_left[16], status_right[16];
-    rb->snprintf(status_left, sizeof(status_left), "偏移:%d", offset);
-    rb->snprintf(status_right, sizeof(status_right), "%d%%", percent);
-    rb->lcd_puts(0, lines_per_screen - 1, (const unsigned char *)status_left);
-    int sw, sh;
-    rb->font_getstringsize((const unsigned char *)status_right, &sw, &sh, FONT_UI);
-    int right_x = LCD_WIDTH - sw;
-    if (right_x >= 0) rb->lcd_puts(right_x / font_width, lines_per_screen - 1, (const unsigned char *)status_right);
+    draw_reader_footer(offset);
 
     rb->lcd_update();
     rb->close(fd);
@@ -1227,7 +1375,19 @@ static int show_menu(const menu_item_t *items, int count, const char *title, int
         rb->lcd_scroll_stop();
         apply_color_scheme();
         rb->lcd_clear_display();
-        if (title) rb->lcd_puts(0, 0, (const unsigned char *)title);
+        if (title) {
+            char counter[16];
+            int counter_width, counter_height;
+            rb->lcd_puts(0, 0, (const unsigned char *)title);
+            rb->snprintf(counter, sizeof(counter), "%d/%d", selected + 1, count);
+            rb->font_getstringsize((const unsigned char *)counter,
+                                   &counter_width, &counter_height, FONT_UI);
+            if (counter_width < LCD_WIDTH - reader_margin_x)
+                rb->lcd_putsxy(LCD_WIDTH - reader_margin_x - counter_width, 0,
+                               (const unsigned char *)counter);
+            rb->lcd_hline(reader_margin_x, LCD_WIDTH - reader_margin_x - 1,
+                          font_height);
+        }
         int start_line = title ? 2 : 0;
         int max_display = lines_per_screen - start_line - 1;
         int scroll_offset = 0;
@@ -1244,6 +1404,9 @@ static int show_menu(const menu_item_t *items, int count, const char *title, int
                 rb->lcd_puts(1, start_line + i, (const unsigned char *)items[idx].text);
             }
         }
+        if (lines_per_screen > 0)
+            rb->lcd_putsxy(reader_margin_x, (lines_per_screen - 1) * font_height,
+                           (const unsigned char *)"L/R选择 SELECT打开 返回阅读选首项");
         rb->lcd_update();
 
         button = rb->button_get_w_tmo(HZ/2);
@@ -1306,8 +1469,10 @@ static int toc_func(void *arg)
             char hdr[32];
             rb->snprintf(hdr, sizeof(hdr), "目录 %d/%d", selected + 1, chapter_count);
             rb->lcd_puts(0, 0, (const unsigned char *)hdr);
+            rb->lcd_hline(reader_margin_x, LCD_WIDTH - reader_margin_x - 1,
+                          font_height);
 
-            int max_display = lines_per_screen - 3;
+            int max_display = lines_per_screen - 4;
             if (max_display < 1) max_display = 1;
             int start_idx = 0;
             if (selected >= max_display) start_idx = selected - max_display + 1;
@@ -1319,7 +1484,7 @@ static int toc_func(void *arg)
                 if (num < 0) num = idx + 1;
                 rb->snprintf(line, sizeof(line), "%d.%s", num, chapter_titles[idx]);
 
-                int y = i + 1;
+                int y = i + 2;
                 if (idx == selected) {
                     rb->lcd_puts(0, y, (const unsigned char *)">");
                     rb->lcd_puts_scroll(1, y, (const unsigned char *)line);
@@ -1497,6 +1662,8 @@ static int bookmark_list_func(void *arg)
         apply_color_scheme();
         rb->lcd_clear_display();
         rb->lcd_puts(0, 0, (const unsigned char *)"书签");
+        rb->lcd_hline(reader_margin_x, LCD_WIDTH - reader_margin_x - 1,
+                      font_height);
         int max_display = lines_per_screen - 3;
         int scroll_offset = 0;
         if (selected >= max_display) scroll_offset = selected - max_display + 1;
@@ -1516,6 +1683,8 @@ static int bookmark_list_func(void *arg)
                 rb->lcd_puts(1, i+2, (const unsigned char *)text);
             }
         }
+        rb->lcd_putsxy(reader_margin_x, (lines_per_screen - 1) * font_height,
+                       (const unsigned char *)"L/R选择 SELECT操作 MENU返回");
         rb->lcd_update();
 
         button = rb->button_get_w_tmo(HZ/2);
@@ -1534,6 +1703,8 @@ static int bookmark_list_func(void *arg)
                 apply_color_scheme();
                 rb->lcd_clear_display();
                 rb->lcd_puts(0, 0, (const unsigned char *)"书签操作");
+                rb->lcd_hline(reader_margin_x, LCD_WIDTH - reader_margin_x - 1,
+                              font_height);
                 char pos[20];
                 if (bookmarks[idx] > 0) {
                     rb->snprintf(pos, sizeof(pos), "位置: %d", bookmarks[idx]);
@@ -1550,6 +1721,8 @@ static int bookmark_list_func(void *arg)
                         rb->lcd_puts(1, i+4, (const unsigned char *)ops[i]);
                     }
                 }
+                rb->lcd_putsxy(reader_margin_x, (lines_per_screen - 1) * font_height,
+                               (const unsigned char *)"L/R选项 SELECT确定 MENU返回");
                 rb->lcd_update();
 
                 op_btn = rb->button_get_w_tmo(HZ/2);
@@ -3204,6 +3377,7 @@ enum plugin_status plugin_start(const void* parameter)
     if (font_width <= 0) font_width = 8;
     lines_per_screen = LCD_HEIGHT / font_height;
     if (lines_per_screen < 3) lines_per_screen = 3;
+    setup_reader_layout();
     LOG_INFO("LCD: %dx%d, Font: width=%d, height=%d, lines=%d",
              LCD_WIDTH, LCD_HEIGHT, font_width, font_height, lines_per_screen);
 

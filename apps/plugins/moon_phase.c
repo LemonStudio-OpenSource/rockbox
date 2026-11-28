@@ -229,13 +229,36 @@ static void moon_calc(int32_t jdn, struct moon_info *mi)
     mi->days_full = (int)((rem + DAY_X100000 / 2) / DAY_X100000);
 }
 
-#if LCD_DEPTH > 1
-#if LCD_DEPTH >= 8
-#define MOON_DARK LCD_DARKGRAY      /* colour: dim grey on black          */
+#if defined(HAVE_LCD_COLOR) && LCD_DEPTH > 1
+#define MOON_BG       LCD_RGBPACK(12, 19, 29)
+#define MOON_SURFACE  LCD_RGBPACK(23, 36, 51)
+#define MOON_EDGE     LCD_RGBPACK(49, 68, 86)
+#define MOON_TEXT     LCD_RGBPACK(232, 238, 242)
+#define MOON_MUTED    LCD_RGBPACK(147, 166, 181)
+#define MOON_ACCENT   LCD_RGBPACK(242, 179, 95)
+#define MOON_GOOD     LCD_RGBPACK(112, 219, 165)
+#define MOON_DARK     LCD_RGBPACK(55, 66, 80)
+#define MOON_LIT      LCD_RGBPACK(248, 214, 132)
+#elif LCD_DEPTH > 1
+#define MOON_BG       LCD_DEFAULT_BG
+#define MOON_SURFACE  LCD_LIGHTGRAY
+#define MOON_EDGE     LCD_DEFAULT_FG
+#define MOON_TEXT     LCD_DEFAULT_FG
+#define MOON_MUTED    LCD_DEFAULT_FG
+#define MOON_ACCENT   LCD_DEFAULT_FG
+#define MOON_GOOD     LCD_DEFAULT_FG
+#define MOON_DARK     LCD_LIGHTGRAY
+#define MOON_LIT      LCD_DEFAULT_FG
 #else
-#define MOON_DARK LCD_LIGHTGRAY     /* greyscale: light grey on white     */
-#endif
-#define MOON_LIT  LCD_DEFAULT_FG
+#define MOON_BG       0
+#define MOON_SURFACE  0
+#define MOON_EDGE     0
+#define MOON_TEXT     0
+#define MOON_MUTED    0
+#define MOON_ACCENT   0
+#define MOON_GOOD     0
+#define MOON_DARK     0
+#define MOON_LIT      0
 #endif
 
 static void put_text(int x, int y, const char *text)
@@ -256,6 +279,75 @@ static int text_width(const char *text)
     int w = 0;
     rb->lcd_getstringsize((const unsigned char *)text, &w, NULL);
     return w;
+}
+
+static void moon_set_fg(unsigned color)
+{
+#if LCD_DEPTH > 1
+    rb->lcd_set_foreground(color);
+#else
+    (void)color;
+#endif
+}
+
+static void moon_ui_begin(void)
+{
+#if LCD_DEPTH > 1
+    rb->lcd_set_background(MOON_BG);
+#endif
+    moon_set_fg(MOON_TEXT);
+    rb->lcd_clear_display();
+}
+
+static int moon_header(const char *title, const char *tag)
+{
+    int fh = font_height();
+    int h = fh + 8;
+    int tw;
+
+#if LCD_DEPTH > 1
+    moon_set_fg(MOON_SURFACE);
+    rb->lcd_fillrect(0, 0, LCD_WIDTH, h);
+    moon_set_fg(MOON_ACCENT);
+    rb->lcd_fillrect(0, h - 2, LCD_WIDTH, 2);
+#endif
+    moon_set_fg(MOON_TEXT);
+    put_text(8, 4, title);
+    if (tag != NULL)
+    {
+        tw = text_width(tag);
+        moon_set_fg(MOON_MUTED);
+        put_text(LCD_WIDTH - tw - 8, 4, tag);
+    }
+    return h;
+}
+
+static void moon_panel(int x, int y, int w, int h)
+{
+    if (w <= 2 || h <= 2)
+        return;
+#if LCD_DEPTH > 1
+    moon_set_fg(MOON_SURFACE);
+    rb->lcd_fillrect(x, y, w, h);
+#endif
+    moon_set_fg(MOON_EDGE);
+    rb->lcd_drawrect(x, y, w, h);
+    moon_set_fg(MOON_TEXT);
+}
+
+static void moon_footer(int y, const char *hint)
+{
+#if LCD_DEPTH > 1
+    moon_set_fg(MOON_SURFACE);
+    rb->lcd_fillrect(0, y, LCD_WIDTH, LCD_HEIGHT - y);
+    moon_set_fg(MOON_EDGE);
+    rb->lcd_fillrect(0, y, LCD_WIDTH, 1);
+#else
+    moon_set_fg(MOON_EDGE);
+    rb->lcd_drawline(0, y, LCD_WIDTH - 1, y);
+#endif
+    moon_set_fg(MOON_MUTED);
+    put_text(8, y + 3, hint);
 }
 
 /* Integer square root for the scanline half width of the disc. */
@@ -310,9 +402,7 @@ static void draw_disc(int cx, int cy, int r, int illum, int cos10000,
 {
     int dy, t;
     if (r < 1 || r > 80) return;
-#if LCD_DEPTH > 1
-    rb->lcd_set_foreground(MOON_DARK);
-#endif
+    moon_set_fg(MOON_DARK);
     for (dy = -r; dy <= r; dy++)
     {
         int w = isqrt_i(r * r - dy * dy);
@@ -324,9 +414,7 @@ static void draw_disc(int cx, int cy, int r, int illum, int cos10000,
         if (illum >= 100) dark_w = 0;
         moon_hspan(cx + dark_x, cy + dy, dark_w, 1);
     }
-#if LCD_DEPTH > 1
-    rb->lcd_set_foreground(MOON_LIT);
-#endif
+    moon_set_fg(MOON_LIT);
     for (dy = -r; dy <= r && illum > 0; dy++)
     {
         int w = isqrt_i(r * r - dy * dy);
@@ -337,9 +425,7 @@ static void draw_disc(int cx, int cy, int r, int illum, int cos10000,
         if (illum >= 100) { lit_x = -w; lit_w = 2 * w + 1; }
         moon_hspan(cx + lit_x, cy + dy, lit_w, 0);
     }
-#if LCD_DEPTH > 1
-    rb->lcd_set_foreground(LCD_DEFAULT_FG);
-#endif
+    moon_set_fg(MOON_TEXT);
 }
 
 /* ---- moon view -------------------------------------------------------- */
@@ -349,29 +435,39 @@ static void draw_moon_view(void)
     struct moon_info mi;
     char buf[48];
     int year, month, day, ny, nm, nd;
-    int fh, tw, top, bottom, radius, cx, cy, by;
+    int fh, header_h, footer_y, card_y, card_h;
+    int top, bottom, radius, cx, cy, info_y, tw;
 
     date_from_jdn(g_jdn, &year, &month, &day);
     moon_calc(g_jdn, &mi);
     fh = font_height();
 
-    rb->lcd_clear_display();
+    moon_ui_begin();
+    header_h = moon_header("月相", "ALMANAC");
+    footer_y = LCD_HEIGHT - fh - 10;
 
+    card_y = header_h + 5;
+    card_h = 2 * fh + 14;
+    moon_panel(7, card_y, LCD_WIDTH - 14, card_h);
     rb->snprintf(buf, sizeof(buf), "%04d-%02d-%02d", year, month, day);
-    put_text(2, 1, buf);
+    moon_set_fg(MOON_ACCENT);
+    put_text(15, card_y + 5, buf);
     rb->snprintf(buf, sizeof(buf), "%d%%", mi.illum);
     tw = text_width(buf);
-    put_text(LCD_WIDTH - tw - 2, 1, buf);
-    put_text(2, 1 + fh, phase_names[mi.phase]);
+    moon_set_fg(MOON_TEXT);
+    put_text(LCD_WIDTH - tw - 15, card_y + 5, buf);
+    moon_set_fg(MOON_MUTED);
+    put_text(15, card_y + fh + 5, phase_names[mi.phase]);
+    moon_set_fg(MOON_EDGE);
+    rb->lcd_fillrect(15, card_y + card_h - 5, LCD_WIDTH - 30, 1);
 
-    /* room for the disc between the status text and the four bottom lines */
-    top = 2 * fh + 4;
-    bottom = LCD_HEIGHT - 4 * fh - 6;
+    /* Keep the disc prominent while reserving a compact two-line event card. */
+    top = card_y + card_h + 7;
+    bottom = footer_y - 2 * fh - 13;
     radius = (bottom - top) / 2 - 2;
-    if (radius > (LCD_WIDTH - 10) / 2) radius = (LCD_WIDTH - 10) / 2;
+    if (radius > (LCD_WIDTH - 18) / 2) radius = (LCD_WIDTH - 18) / 2;
     if (radius > 80) radius = 80;
     if (radius < 3) radius = 0;
-
     if (radius > 0)
     {
         cx = LCD_WIDTH / 2;
@@ -379,17 +475,20 @@ static void draw_moon_view(void)
         draw_disc(cx, cy, radius, mi.illum, mi.cos10000, mi.waxing);
     }
 
-    by = bottom + 3;
+    info_y = bottom + 4;
+    moon_panel(7, info_y, LCD_WIDTH - 14, 2 * fh + 8);
     date_from_jdn(g_jdn + mi.days_new, &ny, &nm, &nd);
-    rb->snprintf(buf, sizeof(buf), "新月 %04d-%02d-%02d %d天",
+    rb->snprintf(buf, sizeof(buf), "新月 %04d-%02d-%02d · %d天",
                  ny, nm, nd, mi.days_new);
-    put_text(2, by, buf);
+    moon_set_fg(MOON_TEXT);
+    put_text(15, info_y + 4, buf);
     date_from_jdn(g_jdn + mi.days_full, &ny, &nm, &nd);
-    rb->snprintf(buf, sizeof(buf), "满月 %04d-%02d-%02d %d天",
+    rb->snprintf(buf, sizeof(buf), "满月 %04d-%02d-%02d · %d天",
                  ny, nm, nd, mi.days_full);
-    put_text(2, by + fh, buf);
-    put_text(2, by + 2 * fh, "左右:日 上下:月");
-    put_text(2, by + 3 * fh, "选择:日历 退出");
+    moon_set_fg(MOON_TEXT);
+    put_text(15, info_y + fh + 4, buf);
+
+    moon_footer(footer_y, "左右:日期 上下:月份 选择:月历");
 }
 
 /* ---- calendar view ---------------------------------------------------- */
@@ -399,50 +498,62 @@ static void draw_calendar_view(void)
     struct moon_info mi;
     char buf[48];
     int year, month, day, fh, tw;
-    int cell_w, cell_h, grid_x, grid_top, grid_bottom, hints_y;
-    int first_jdn, first_wday, ndays, show_icons;
+    int header_h, footer_y, card_y, card_h;
+    int cell_w, cell_h, grid_x, weekday_y, grid_top, grid_bottom;
+    int first_jdn, first_wday, ndays, show_icons, icon_r;
     int i, daynum, col, row, x, gy;
 
     date_from_jdn(g_jdn, &year, &month, &day);
     moon_calc(g_jdn, &mi);
     fh = font_height();
 
-    rb->lcd_clear_display();
+    moon_ui_begin();
+    header_h = moon_header("月历", "CALENDAR");
+    footer_y = LCD_HEIGHT - fh - 10;
 
+    card_y = header_h + 5;
+    card_h = 2 * fh + 5;
+    moon_panel(7, card_y, LCD_WIDTH - 14, card_h);
     rb->snprintf(buf, sizeof(buf), "%04d-%02d-%02d", year, month, day);
-    put_text(2, 1, buf);
+    moon_set_fg(MOON_ACCENT);
+    put_text(15, card_y + 4, buf);
     rb->snprintf(buf, sizeof(buf), "%d%%", mi.illum);
     tw = text_width(buf);
-    put_text(LCD_WIDTH - tw - 2, 1, buf);
-    put_text(2, 1 + fh, phase_names[mi.phase]);
-
+    moon_set_fg(MOON_TEXT);
+    put_text(LCD_WIDTH - tw - 15, card_y + 4, buf);
     rb->snprintf(buf, sizeof(buf), "%04d年%s", year, month_names[month - 1]);
     tw = text_width(buf);
-    put_text(LCD_WIDTH - tw - 2, 1 + fh, buf);
+    moon_set_fg(MOON_TEXT);
+    put_text(LCD_WIDTH - tw - 15, card_y + fh + 4, buf);
+    moon_set_fg(MOON_MUTED);
+    put_text(15, card_y + fh + 4, phase_names[mi.phase]);
 
-    cell_w = (LCD_WIDTH - 4) / 7;
+    cell_w = (LCD_WIDTH - 14) / 7;
     if (cell_w < 7) cell_w = 7;
     if (cell_w > 46) cell_w = 46;
     grid_x = (LCD_WIDTH - 7 * cell_w) / 2;
-
-    hints_y = LCD_HEIGHT - fh - 2;
-    grid_top = 2 + 3 * fh;
-    grid_bottom = hints_y - 3;
+    weekday_y = card_y + card_h + 4;
+    grid_top = weekday_y + fh + 3;
+    grid_bottom = footer_y - 2;
     cell_h = (grid_bottom - grid_top) / 6;
     if (cell_h < 1) cell_h = 1;
     if (cell_h > 30) cell_h = 30;
-    show_icons = (cell_h >= fh + 8 && cell_w >= 9);
+    show_icons = (cell_h >= fh + 4 && cell_w >= 9);
+    icon_r = (cell_h >= fh + 8) ? 2 : 1;
 
+    moon_panel(grid_x - 3, weekday_y - 3, 7 * cell_w + 6,
+               grid_bottom - weekday_y + 4);
     first_jdn = jdn_from_date(year, month, 1);
     first_wday = (int)((first_jdn + 1) % 7);
     ndays = days_in_month(year, month);
 
     for (col = 0; col < 7; col++)
     {
-        const char *name = weekday_names[cell_w >= 20 ? 0 : 1][col];
+        const char *name = weekday_names[0][col];
         tw = text_width(name);
+        moon_set_fg(col == 0 ? MOON_ACCENT : MOON_MUTED);
         put_text(grid_x + col * cell_w + (cell_w - tw) / 2,
-                 1 + 2 * fh, name);
+                 weekday_y, name);
     }
 
     for (i = 0; i < first_wday + ndays; i++)
@@ -455,29 +566,43 @@ static void draw_calendar_view(void)
         row = i / 7;
         if (row >= 6)
             break;
+        if (daynum < 1)
+            continue;
 
         x = grid_x + col * cell_w;
         gy = grid_top + row * cell_h;
         cj = first_jdn + (daynum - 1);
         moon_calc(cj, &ci);
 
+        if (cj == g_jdn)
+        {
+#if LCD_DEPTH > 1
+            moon_set_fg(MOON_ACCENT);
+            rb->lcd_fillrect(x + 1, gy + 1, cell_w - 2, cell_h - 2);
+#endif
+        }
+        moon_set_fg(cj == g_jdn ? MOON_BG : (col == 0 ? MOON_ACCENT : MOON_TEXT));
         rb->snprintf(buf, sizeof(buf), "%d", daynum);
         tw = text_width(buf);
         put_text(x + (cell_w - tw) / 2, gy + 1, buf);
 
         if (show_icons)
         {
-            int icon_x = x + (cell_w - 5) / 2;
+            int icon_size = 2 * icon_r + 1;
+            int icon_x = x + (cell_w - icon_size) / 2;
             int icon_y = gy + fh + 1;
-            draw_disc(icon_x + 2, icon_y + 2, 2,
+            draw_disc(icon_x + icon_r, icon_y + icon_r, icon_r,
                       ci.illum, ci.cos10000, ci.waxing);
         }
 
         if (cj == g_jdn && cell_w > 4 && cell_h > 4)
+        {
+            moon_set_fg(MOON_ACCENT);
             rb->lcd_drawrect(x + 1, gy + 1, cell_w - 2, cell_h - 2);
+        }
     }
 
-    put_text(2, hints_y, "左右:月 上下:日 选择:月相");
+    moon_footer(footer_y, "左右:月份 上下:日期 选择:月相");
 }
 
 /* ---- plugin entry point ----------------------------------------------- */
@@ -526,6 +651,10 @@ enum plugin_status plugin_start(const void *parameter)
         switch (action)
         {
         case PLA_EXIT: case PLA_CANCEL:
+#if LCD_DEPTH > 1
+            rb->lcd_set_foreground(LCD_DEFAULT_FG);
+            rb->lcd_set_background(LCD_DEFAULT_BG);
+#endif
             rb_cjk_unload(font_id);
             return PLUGIN_OK;
         case PLA_SELECT:

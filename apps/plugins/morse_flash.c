@@ -19,6 +19,36 @@
 #include <stddef.h>
 #include <stdbool.h>
 #include <string.h>
+
+#if defined(HAVE_LCD_COLOR) && LCD_DEPTH > 1
+#define MF_BG       LCD_RGBPACK(12, 19, 29)
+#define MF_SURFACE  LCD_RGBPACK(23, 36, 51)
+#define MF_EDGE     LCD_RGBPACK(49, 68, 86)
+#define MF_TEXT     LCD_RGBPACK(232, 238, 242)
+#define MF_MUTED    LCD_RGBPACK(147, 166, 181)
+#define MF_ACCENT   LCD_RGBPACK(242, 179, 95)
+#define MF_GOOD     LCD_RGBPACK(112, 219, 165)
+#define MF_BAD      LCD_RGBPACK(255, 118, 118)
+#elif LCD_DEPTH > 1
+#define MF_BG       LCD_DEFAULT_BG
+#define MF_SURFACE  LCD_LIGHTGRAY
+#define MF_EDGE     LCD_DEFAULT_FG
+#define MF_TEXT     LCD_DEFAULT_FG
+#define MF_MUTED    LCD_DEFAULT_FG
+#define MF_ACCENT   LCD_DEFAULT_FG
+#define MF_GOOD     LCD_DEFAULT_FG
+#define MF_BAD      LCD_DEFAULT_FG
+#else
+#define MF_BG       0
+#define MF_SURFACE  0
+#define MF_EDGE     0
+#define MF_TEXT     0
+#define MF_MUTED    0
+#define MF_ACCENT   0
+#define MF_GOOD     0
+#define MF_BAD      0
+#endif
+
 #define MF_MSG_MAX     16
 #define MF_PICK_COUNT  40
 #define MF_QUIZ_COUNT  36
@@ -80,6 +110,91 @@ static void mf_center(int y, const char *s)
 {
     int x = (LCD_WIDTH - mf_width(s)) / 2;
     mf_put(x < 0 ? 0 : x, y, s);
+}
+
+static void mf_set_fg(unsigned color)
+{
+#if LCD_DEPTH > 1
+    rb->lcd_set_foreground(color);
+#else
+    (void)color;
+#endif
+}
+
+static void mf_ui_begin(void)
+{
+#if LCD_DEPTH > 1
+    rb->lcd_set_background(MF_BG);
+#endif
+    mf_set_fg(MF_TEXT);
+    rb->lcd_clear_display();
+}
+
+static int mf_header(const char *title, const char *tag)
+{
+    int lh = mf_lh();
+    int h = lh + 8;
+    int tw;
+
+#if LCD_DEPTH > 1
+    mf_set_fg(MF_SURFACE);
+    rb->lcd_fillrect(0, 0, LCD_WIDTH, h);
+    mf_set_fg(MF_ACCENT);
+    rb->lcd_fillrect(0, h - 2, LCD_WIDTH, 2);
+#endif
+    mf_set_fg(MF_TEXT);
+    mf_put(8, 4, title);
+    if (tag != NULL)
+    {
+        tw = mf_width(tag);
+        mf_set_fg(MF_MUTED);
+        mf_put(LCD_WIDTH - tw - 8, 4, tag);
+    }
+    return h;
+}
+
+static void mf_panel(int x, int y, int w, int h)
+{
+    if (w <= 2 || h <= 2)
+        return;
+#if LCD_DEPTH > 1
+    mf_set_fg(MF_SURFACE);
+    rb->lcd_fillrect(x, y, w, h);
+#endif
+    mf_set_fg(MF_EDGE);
+    rb->lcd_drawrect(x, y, w, h);
+    mf_set_fg(MF_TEXT);
+}
+
+static void mf_footer(int y, const char *hint)
+{
+#if LCD_DEPTH > 1
+    mf_set_fg(MF_SURFACE);
+    rb->lcd_fillrect(0, y, LCD_WIDTH, LCD_HEIGHT - y);
+    mf_set_fg(MF_EDGE);
+    rb->lcd_fillrect(0, y, LCD_WIDTH, 1);
+#else
+    mf_set_fg(MF_EDGE);
+    rb->lcd_drawline(0, y, LCD_WIDTH - 1, y);
+#endif
+    mf_set_fg(MF_MUTED);
+    mf_put(8, y + 3, hint);
+    mf_set_fg(MF_TEXT);
+}
+
+static void mf_status(int x, int y, const char *label, unsigned color)
+{
+    int w = mf_width(label) + 14;
+#if LCD_DEPTH > 1
+    mf_set_fg(color);
+    rb->lcd_fillrect(x, y, w, mf_lh() + 4);
+    mf_set_fg(MF_BG);
+#else
+    (void)color;
+    mf_set_fg(MF_TEXT);
+#endif
+    mf_put(x + 7, y + 2, label);
+    mf_set_fg(MF_TEXT);
 }
 static void mf_append(char *dst, int dstsz, const char *src)
 {
@@ -209,24 +324,47 @@ static void mf_draw_tape(const struct mf_tape *t, int y0, int ymax)
 }
 static void mf_draw_tx(int playing, int speed, const struct mf_tape *tape, const char *footer)
 {
-    char buf[MF_MSG_MAX + 16];
+    char buf[MF_MSG_MAX + 24];
     int lh = mf_lh();
-    int footer_y = LCD_HEIGHT - lh - 2;
-    int y;
-    rb->lcd_clear_display();
-    mf_center(2, "摩尔斯电码");
-    y = 2 + lh + 2;
-    if (playing) mf_put(2, y, "发报中");
-    else {
-        rb->snprintf(buf, sizeof buf, "速度 %d 毫秒  < >", mf_speed[speed]);
-        mf_put(2, y, buf);
+    int header_h, footer_y, card_y, card_h, tape_y;
+
+    mf_ui_begin();
+    header_h = mf_header("发报", "MORSE");
+    footer_y = LCD_HEIGHT - lh - 10;
+    card_y = header_h + 5;
+    card_h = 2 * lh + 20;
+    mf_panel(7, card_y, LCD_WIDTH - 14, card_h);
+
+    if (playing)
+        mf_status(15, card_y + 6, "发报中", MF_GOOD);
+    else
+        mf_status(15, card_y + 6, "待命", MF_ACCENT);
+
+    mf_set_fg(MF_MUTED);
+    if (playing)
+        mf_put(104, card_y + 9, "正在逐字闪示");
+    else
+    {
+        rb->snprintf(buf, sizeof buf, "速度 %d 毫秒  ·  左右调整",
+                     mf_speed[speed]);
+        mf_put(104, card_y + 9, buf);
     }
-    y += lh + 2;
-    if (mf_msg_len > 0) rb->snprintf(buf, sizeof buf, "电文: %s", mf_msg);
-    else rb->strlcpy(buf, "电文: (空)", sizeof buf);
-    y = mf_wrap(2, y, LCD_WIDTH - 4, 2, buf, lh);
-    mf_draw_tape(tape, y + 3, footer_y - 2);
-    mf_put(2, footer_y, footer);
+
+    if (mf_msg_len > 0)
+        rb->snprintf(buf, sizeof buf, "电文  %s", mf_msg);
+    else
+        rb->strlcpy(buf, "电文  (空)", sizeof buf);
+    mf_set_fg(MF_TEXT);
+    mf_wrap(15, card_y + lh + 9, LCD_WIDTH - 30, 1, buf, lh);
+
+    tape_y = card_y + card_h + 7;
+    mf_panel(7, tape_y, LCD_WIDTH - 14, footer_y - tape_y - 5);
+    mf_set_fg(MF_MUTED);
+    mf_put(15, tape_y + 5, "时序记录");
+    mf_set_fg(MF_ACCENT);
+    mf_draw_tape(tape, tape_y + lh + 4, footer_y - 8);
+
+    mf_footer(footer_y, footer);
     rb->lcd_update();
 }
 static int mf_send(const char *msg, int unit_ms, struct mf_tape *tape)
@@ -325,41 +463,81 @@ static void mf_draw_encode(int sel)
     int lh = mf_lh();
     int cols = mf_cols();
     int rows = (MF_PICK_COUNT + cols - 1) / cols;
-    int footer_y = LCD_HEIGHT - lh - 2;
+    int header_h, footer_y, message_y, message_h, morse_y, morse_h;
     int cell_w = LCD_WIDTH / cols;
-    int cell_h = lh + 2;
-    int max_rows, sel_row, row_off, y, r, c;
-    rb->lcd_clear_display();
-    mf_center(2, "摩尔斯电码");
-    y = 2 + lh + 2;
-    if (mf_msg_len > 0) rb->snprintf(buf, sizeof buf, "电文: %s", mf_msg);
-    else rb->strlcpy(buf, "电文: (空)", sizeof buf);
-    y = mf_wrap(2, y, LCD_WIDTH - 4, 2, buf, lh) + 2;
+    int cell_h = lh + 3;
+    int max_rows, sel_row, row_off, grid_y, r, c;
+
+    mf_ui_begin();
+    header_h = mf_header("编码", "MORSE");
+    footer_y = LCD_HEIGHT - lh - 10;
+
+    message_y = header_h + 5;
+    message_h = lh + 16;
+    mf_panel(7, message_y, LCD_WIDTH - 14, message_h);
+    mf_set_fg(MF_MUTED);
+    mf_put(15, message_y + 5, "电文");
+    if (mf_msg_len > 0)
+        rb->snprintf(buf, sizeof buf, "%s   %d/%d", mf_msg,
+                     mf_msg_len, MF_MSG_MAX);
+    else
+        rb->snprintf(buf, sizeof buf, "(空)   0/%d", MF_MSG_MAX);
+    mf_set_fg(MF_TEXT);
+    mf_put(64, message_y + 5, buf);
+
+    morse_y = message_y + message_h + 5;
+    morse_h = 5 * lh + 8;
+    if (morse_y + morse_h > footer_y - 5)
+        morse_h = footer_y - morse_y - 5;
+    mf_panel(7, morse_y, LCD_WIDTH - 14, morse_h);
+    mf_set_fg(MF_MUTED);
+    mf_put(15, morse_y + 4, "摩尔斯预览");
     mf_build_morse(mf_msg, mf_morse, (int)sizeof mf_morse);
-    rb->snprintf(mbuf, sizeof mbuf, "摩尔斯: %s", mf_morse);
-    y = mf_wrap(2, y, LCD_WIDTH - 4, 4, mbuf, lh) + 4;
-    max_rows = (footer_y - y - 2) / cell_h;
+    rb->snprintf(mbuf, sizeof mbuf, "%s", mf_morse[0] ? mf_morse : "(空)");
+    mf_set_fg(MF_ACCENT);
+    mf_wrap(15, morse_y + lh + 2, LCD_WIDTH - 30, 4, mbuf, lh);
+
+    grid_y = morse_y + morse_h + 5;
+    max_rows = (footer_y - grid_y - 3) / cell_h;
     if (max_rows < 1) max_rows = 1;
     if (max_rows > rows) max_rows = rows;
     sel_row = sel / cols;
     row_off = (sel_row >= max_rows) ? sel_row - max_rows + 1 : 0;
     if (row_off > rows - max_rows) row_off = rows - max_rows;
     if (row_off < 0) row_off = 0;
-    for (r = 0; r < max_rows; r++) {
-        for (c = 0; c < cols; c++) {
+
+    for (r = 0; r < max_rows; r++)
+    {
+        for (c = 0; c < cols; c++)
+        {
             int item = (row_off + r) * cols + c;
             int x = c * cell_w;
-            int cy = y + r * cell_h;
+            int cy = grid_y + r * cell_h;
             int tw;
             if (item >= MF_PICK_COUNT) break;
             mf_label(item, label, (int)sizeof label);
+            if (item == sel)
+            {
+#if LCD_DEPTH > 1
+                mf_set_fg(MF_ACCENT);
+                rb->lcd_fillrect(x + 2, cy + 1, cell_w - 4, cell_h - 1);
+                mf_set_fg(MF_BG);
+#else
+                mf_set_fg(MF_TEXT);
+#endif
+            }
+            else
+                mf_set_fg(MF_TEXT);
             tw = mf_width(label);
-            mf_put(x + (cell_w - tw) / 2, cy + 1, label);
+            mf_put(x + (cell_w - tw) / 2, cy + 2, label);
             if (item == sel && cell_w > 4 && cell_h > 5)
-                rb->lcd_drawrect(x + 1, cy, cell_w - 2, cell_h - 1);
+            {
+                mf_set_fg(MF_ACCENT);
+                rb->lcd_drawrect(x + 1, cy, cell_w - 2, cell_h);
+            }
         }
     }
-    mf_put(2, footer_y, "选择:添加 返回:删除");
+    mf_footer(footer_y, "方向移动 选择添加 取消删除 退出返回");
     rb->lcd_update();
 }
 static int encode_view(void)
@@ -428,55 +606,119 @@ static void mf_draw_drill(int q, int score, int streak, const char cand[4],
 {
     char buf[48];
     int lh = mf_lh();
-    int footer_y = LCD_HEIGHT - lh - 2;
+    int header_h, footer_y, card_y, card_h, choice_y;
     int box_w = LCD_WIDTH / 4;
-    int box_h = lh + 8;
-    int y, by, i;
-    rb->lcd_clear_display();
-    mf_center(2, "摩尔斯听辨");
-    y = 2 + lh + 2;
-    rb->snprintf(buf, sizeof buf, "第 %d/%d 题  得分 %d", q + 1, MF_QUESTIONS, score);
-    mf_put(2, y, buf);
-    y += lh;
+    int box_h = lh + 14;
+    int i;
+
+    mf_ui_begin();
+    header_h = mf_header("听辨训练", "QUIZ");
+    footer_y = LCD_HEIGHT - lh - 10;
+    card_y = header_h + 5;
+    card_h = 2 * lh + 15;
+    mf_panel(7, card_y, LCD_WIDTH - 14, card_h);
+
+    rb->snprintf(buf, sizeof buf, "第 %d/%d 题", q + 1, MF_QUESTIONS);
+    mf_set_fg(MF_TEXT);
+    mf_put(15, card_y + 6, buf);
+    rb->snprintf(buf, sizeof buf, "得分 %d", score);
+    mf_set_fg(MF_ACCENT);
+    mf_put(132, card_y + 6, buf);
     rb->snprintf(buf, sizeof buf, "连击 %d", streak);
-    mf_put(2, y, buf);
-    y += lh + 4;
-    if (answered) mf_put(2, y, correct ? "正确!" : "错误!");
-    else mf_put(2, y, "你听到了什么?");
-    by = y + lh + 10;
-    if (by + box_h > footer_y - lh - 4) by = footer_y - lh - 4 - box_h;
-    if (by < y + lh) by = y + lh;
-    for (i = 0; i < 4; i++) {
+    mf_set_fg(MF_MUTED);
+    mf_put(232, card_y + 6, buf);
+
+    if (answered)
+        mf_status(15, card_y + lh + 4, correct ? "正确" : "错误",
+                  correct ? MF_GOOD : MF_BAD);
+    else
+        mf_status(15, card_y + lh + 4, "聆听", MF_ACCENT);
+    mf_set_fg(MF_MUTED);
+    mf_put(98, card_y + lh + 7,
+           answered ? "结果将自动进入下一题" : "你听到了哪个字符?");
+
+    choice_y = footer_y - box_h - lh - 13;
+    if (choice_y < card_y + card_h + 8)
+        choice_y = card_y + card_h + 8;
+    for (i = 0; i < 4; i++)
+    {
         int x = i * box_w;
         char label[2];
         label[0] = cand[i];
         label[1] = '\0';
-        mf_put(x + (box_w - mf_width(label)) / 2, by + 4, label);
-        if (i == sel) rb->lcd_drawrect(x + 2, by, box_w - 4, box_h);
+        if (i == sel)
+        {
+#if LCD_DEPTH > 1
+            mf_set_fg(MF_ACCENT);
+            rb->lcd_fillrect(x + 3, choice_y, box_w - 6, box_h);
+            mf_set_fg(MF_BG);
+#else
+            mf_set_fg(MF_TEXT);
+#endif
+        }
+        else
+        {
+#if LCD_DEPTH > 1
+            mf_set_fg(MF_SURFACE);
+            rb->lcd_fillrect(x + 3, choice_y, box_w - 6, box_h);
+#endif
+            mf_set_fg(MF_TEXT);
+        }
+        mf_put(x + (box_w - mf_width(label)) / 2, choice_y + 6, label);
+#if LCD_DEPTH > 1
+        mf_set_fg(i == sel ? MF_ACCENT : MF_EDGE);
+        rb->lcd_drawrect(x + 2, choice_y - 1, box_w - 4, box_h + 2);
+#else
+        if (i == sel)
+        {
+            mf_set_fg(MF_TEXT);
+            rb->lcd_drawrect(x + 2, choice_y - 1, box_w - 4, box_h + 2);
+        }
+#endif
     }
-    if (answered && !correct) {
+    if (answered && !correct)
+    {
         rb->snprintf(buf, sizeof buf, "答案是 %c", target);
-        mf_put(2, by + box_h + 4, buf);
-    } else if (!answered) mf_put(2, by + box_h + 4, "左右选择 选择确认");
-    mf_put(2, footer_y, answered ? "下一题..." : "上:重播 退出");
+        mf_set_fg(MF_BAD);
+        mf_put(15, choice_y + box_h + 4, buf);
+    }
+    else if (!answered)
+    {
+        mf_set_fg(MF_MUTED);
+        mf_put(15, choice_y + box_h + 4, "左右:选择 选择:确认");
+    }
+    mf_footer(footer_y, answered ? "稍候进入下一题  退出:返回" :
+              "上重播 左右选 中键确认 退出返回");
     rb->lcd_update();
 }
 static void mf_summary(int score, int best)
 {
     char buf[40];
     int lh = mf_lh();
-    int y;
-    rb->lcd_clear_display();
-    mf_center(2, "本轮结束");
-    y = 2 + lh * 3;
+    int header_h, card_y, card_h, y, i;
+
+    mf_ui_begin();
+    header_h = mf_header("本轮结束", "RESULT");
+    card_y = header_h + 17;
+    card_h = 3 * lh + 42;
+    mf_panel(35, card_y, LCD_WIDTH - 70, card_h);
+    y = card_y + 10;
     rb->snprintf(buf, sizeof buf, "得分 %d / %d", score, MF_QUESTIONS);
+    mf_set_fg(MF_TEXT);
     mf_center(y, buf);
-    y += lh + 2;
+    y += lh + 8;
+    for (i = 0; i < MF_QUESTIONS; i++)
+    {
+        mf_set_fg(i < score ? MF_GOOD : MF_EDGE);
+        rb->lcd_fillrect(64 + i * 19, y, 13, 6);
+    }
+    y += 14;
     rb->snprintf(buf, sizeof buf, "最佳连击 %d", best);
+    mf_set_fg(MF_ACCENT);
     mf_center(y, buf);
-    y += lh + 2;
-    mf_center(y, (score == MF_QUESTIONS) ? "完美!" : "继续练习");
-    mf_center(LCD_HEIGHT - lh - 2, "选择:菜单");
+    mf_set_fg(MF_MUTED);
+    mf_center(y + lh + 5, (score == MF_QUESTIONS) ? "完美通关" : "继续练习");
+    mf_footer(LCD_HEIGHT - lh - 10, "选择:菜单  退出:返回");
     rb->lcd_update();
 }
 static int drill_view(void)
@@ -530,23 +772,48 @@ static int drill_view(void)
 static void mf_draw_menu(int sel)
 {
     static const char *items[] = { "编码", "发报", "听辨", "退出" };
+    static const char *subs[] = { "编辑文字并预览", "按节奏闪示", "十题练习", "离开插件" };
     int lh = mf_lh();
-    int item_h = lh + 6;
-    int total = (int)ARRAYLEN(items) * item_h;
-    int y0 = (LCD_HEIGHT - total) / 2;
-    int i;
-    rb->lcd_clear_display();
-    mf_center(2, "摩尔斯电码");
-    for (i = 0; i < (int)ARRAYLEN(items); i++) {
+    int item_h = lh + 12;
+    int header_h, footer_y, y0, i;
+
+    mf_ui_begin();
+    header_h = mf_header("摩尔斯电码", "MORSE");
+    footer_y = LCD_HEIGHT - lh - 10;
+    y0 = header_h + (footer_y - header_h - 4 - 4 * item_h) / 2;
+    mf_panel(27, y0 - 7, LCD_WIDTH - 54, 4 * item_h + 14);
+    for (i = 0; i < (int)ARRAYLEN(items); i++)
+    {
         int ty = y0 + i * item_h;
-        int tw = mf_width(items[i]);
-        int tx = (LCD_WIDTH - tw) / 2;
-        if (tx < 0) tx = 0;
-        mf_put(tx, ty, items[i]);
-        if (i == sel && tx > 6 && tw + 12 < LCD_WIDTH)
-            rb->lcd_drawrect(tx - 6, ty - 2, tw + 12, lh + 4);
+        if (i == sel)
+        {
+#if LCD_DEPTH > 1
+            mf_set_fg(MF_ACCENT);
+            rb->lcd_fillrect(34, ty - 3, LCD_WIDTH - 68, item_h - 1);
+            mf_set_fg(MF_BG);
+#else
+            mf_set_fg(MF_TEXT);
+#endif
+        }
+        else
+            mf_set_fg(MF_TEXT);
+        mf_put(48, ty + 1, items[i]);
+        mf_set_fg(i == sel ? MF_BG : MF_MUTED);
+        mf_put(111, ty + 1, subs[i]);
+#if LCD_DEPTH == 1
+        if (i == sel)
+        {
+            mf_set_fg(MF_TEXT);
+            rb->lcd_drawrect(34, ty - 3, LCD_WIDTH - 68, item_h - 1);
+        }
+#endif
+        if (i != (int)ARRAYLEN(items) - 1)
+        {
+            mf_set_fg(i == sel ? MF_ACCENT : MF_EDGE);
+            rb->lcd_fillrect(44, ty + item_h - 3, LCD_WIDTH - 88, 1);
+        }
     }
-    mf_put(2, LCD_HEIGHT - lh - 2, "上下选择 退出");
+    mf_footer(footer_y, "滚轮/上下:移动 选择:打开 退出:离开");
     rb->lcd_update();
 }
 static int menu_view(void)
@@ -594,6 +861,10 @@ enum plugin_status plugin_start(const void *parameter)
             default:          view = menu_view();     break;
         }
     }
+#if LCD_DEPTH > 1
+    rb->lcd_set_foreground(LCD_DEFAULT_FG);
+    rb->lcd_set_background(LCD_DEFAULT_BG);
+#endif
     rb->lcd_clear_display();
     rb->lcd_update();
     mf_backlight();

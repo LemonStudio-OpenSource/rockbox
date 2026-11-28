@@ -10,3 +10,6 @@ trs80/t80core.c
 trs80/t80video.c
 trs80/t80font.c
 core/zilogz80.c
+core/i8080.c
+altair/altair_hw.c
+altair/altair.c

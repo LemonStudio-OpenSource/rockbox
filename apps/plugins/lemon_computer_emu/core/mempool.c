@@ -22,10 +22,26 @@ uint16_t le_fb[LE_FB_W * LE_FB_H];
 
 /* Last-resort log area when the plugin buffer is already used up. */
 static char le_log_fallback[2048];
+/* The borrowed tail of the plugin buffer is shared too. Wipe only the
+ * capacity actually lent to the logger, after the owner has flushed it. */
+static char *le_log_borrowed;
+static size_t le_log_borrowed_size;
 
 void le_ram_clear(void)
 {
     rb->memset(le_ram, 0, sizeof(le_ram));
+}
+
+void le_pool_clear(void)
+{
+    le_ram_clear();
+    rb->memset(le_rom, 0, sizeof(le_rom));
+    rb->memset(le_fb, 0, sizeof(le_fb));
+    rb->memset(le_log_fallback, 0, sizeof(le_log_fallback));
+    if (le_log_borrowed)
+        rb->memset(le_log_borrowed, 0, le_log_borrowed_size);
+    le_log_borrowed = NULL;
+    le_log_borrowed_size = 0;
 }
 
 char *le_log_buffer(size_t want, size_t *out_size)
@@ -44,6 +60,10 @@ char *le_log_buffer(size_t want, size_t *out_size)
     if (want == 0 || want > avail - 1024)
         want = avail - 1024;
 
+    if (buf != le_log_borrowed || want > le_log_borrowed_size) {
+        le_log_borrowed = buf;
+        le_log_borrowed_size = want;
+    }
     if (out_size)
         *out_size = want;
     return buf;

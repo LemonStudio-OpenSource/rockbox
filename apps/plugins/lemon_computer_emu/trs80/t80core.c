@@ -39,6 +39,10 @@
 uint8_t trs_kb_row[8];
 Z80 t80_cpu;
 static logger_t* t80_log = NULL;
+static int video_dirty = 1;
+
+int trs80_video_dirty(void) { return video_dirty; }
+void trs80_video_clean(void) { video_dirty = 0; }
 
 uint8_t trs80_read(uint16_t addr) {
     /* keyboard scan region 0x3800-0x3BFF */
@@ -65,6 +69,7 @@ void trs80_write(uint16_t addr, uint8_t val) {
 
     /* video display RAM 0x3C00-0x3FFF: writable */
     if (addr >= 0x3C00 && addr <= 0x3FFF) {
+        if (le_ram[addr] != val) video_dirty = 1;
         le_ram[addr] = val;
         return;
     }
@@ -105,6 +110,7 @@ void trs80_load_rom_b(const uint8_t* rom, uint32_t size) {
 }
 
 void trs80_reset(void) {
+    video_dirty = 1;
     z80_init(&t80_cpu);
     t80_cpu.mem_read = t80_cpu_read;
     t80_cpu.mem_write = t80_cpu_write;
@@ -136,6 +142,7 @@ void trs80_save_cpu(Z80* out) {
 
 void trs80_restore_cpu(const Z80* in) {
     if (!in) return;
+    video_dirty = 1;
     t80_cpu = *in;
     t80_cpu.mem_read = t80_cpu_read;
     t80_cpu.mem_write = t80_cpu_write;

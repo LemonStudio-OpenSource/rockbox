@@ -76,7 +76,7 @@ static void render_text(void) {
         int lb = a2_line_base(row);
         for (col = 0; col < 40; col++) {
             uint8_t b = le_ram[base + lb + col];
-            a2_draw_char_cell(col, row, b & 0x7F, COLOR_PHOSPHOR, 0);
+            a2_draw_char_cell(col, row, a2_text_char(b), COLOR_PHOSPHOR, 0);
         }
     }
 }
@@ -98,7 +98,7 @@ static void render_lores(void) {
             int lb = a2_line_base(row);
             for (col = 0; col < 40; col++) {
                 uint8_t b = le_ram[base + lb + col];
-                a2_draw_char_cell(col, row, b & 0x7F, COLOR_PHOSPHOR, 0);
+                a2_draw_char_cell(col, row, a2_text_char(b), COLOR_PHOSPHOR, 0);
             }
         }
     }
@@ -128,7 +128,7 @@ static void render_hires(void) {
             int lb = a2_line_base(row);
             for (int col = 0; col < 40; col++) {
                 uint8_t b = le_ram[base2 + lb + col];
-                a2_draw_char_cell(col, row, b & 0x7F, COLOR_PHOSPHOR, 0);
+                a2_draw_char_cell(col, row, a2_text_char(b), COLOR_PHOSPHOR, 0);
             }
         }
     }

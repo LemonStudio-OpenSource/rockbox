@@ -1,0 +1,40 @@
+lib8080 CPU core
+Source: https://github.com/GunshipPenguin/lib8080
+Imported from the locally downloaded ui/upstream/lib8080-master/src/i8080.c
+and i8080.h. This import does not record an upstream Git commit identifier.
+
+Copyright (c) 2018 Rhys Rustad-Elliott
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of
+this software and associated documentation files (the "Software"), to deal in
+the Software without restriction, including without limitation the rights to
+use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software is furnished to do so,
+subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS
+FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
+COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
+IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
+CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+Local patch summary:
+- Removed filesystem loading, stdio, and process termination. The caller owns
+  memory/memsize and loads its own image (Rockbox: external le_ram).
+- Made the parity lookup table static const unsigned char and internal helpers
+  static; no additional emulated RAM allocation is introduced.
+- Wrapped every emulated bus address and PC advance to 16 bits; word accesses
+  use checked byte accesses, including at 0xffff and with partial RAM backing.
+- Consumed pending interrupt opcodes once, kept disabled interrupts from
+  releasing HLT, and added EI enable delay through the following instruction.
+- Corrected unconditional RET/alternate RET to 10 T states (Rcc remains 5/11).
+- Fetched CALL operands before stack writes, preserving overlapping operands.
+- Masked IN handler results to eight bits and clarified the unchanged DCR AC
+  expression (8080 carry-out convention, not the Z80 half-borrow convention).
+
+The CP/M diagnostic ROMs remain upstream test assets; they are NOT covered by
+this MIT notice. See upstream README.md for their individual ownership/license.

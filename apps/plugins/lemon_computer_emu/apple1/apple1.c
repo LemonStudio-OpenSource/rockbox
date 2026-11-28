@@ -3,6 +3,7 @@
 #include "plugin.h"
 #include "../core/mos6502.h"
 #include "../core/mempool.h"
+#include "../core/ui.h"
 
 /* ============================================================
    Logging
@@ -56,15 +57,19 @@ static void init_input(void) {
 /* ============================================================
    Screen & colors
    ============================================================ */
-#define SCREEN_W 320
-#define SCREEN_H 240
+#define SCREEN_W LCD_WIDTH
+#define SCREEN_H LCD_HEIGHT
 
-#define COLOR_BG      0x0000
-#define COLOR_TEXT    0xFFFF
-#define COLOR_CURSOR  0xFFFF
-#define COLOR_LABEL   0x8410
-#define COLOR_HIGHLIGHT_BG 0xFFFF
-#define COLOR_STATUS  0xFFFF
+#define COLOR_BG      LCD_RGBPACK(12, 19, 29)
+#define COLOR_SURFACE LCD_RGBPACK(23, 36, 51)
+#define COLOR_EDGE    LCD_RGBPACK(49, 68, 86)
+#define COLOR_TEXT    LCD_RGBPACK(232, 238, 242)
+#define COLOR_MUTED   LCD_RGBPACK(147, 166, 181)
+#define COLOR_ACCENT  LCD_RGBPACK(242, 179, 95)
+#define COLOR_RUNNING LCD_RGBPACK(112, 219, 165)
+#define UI_MARGIN 6
+#define TERMINAL_TOP 39
+#define FOOTER_TOP (SCREEN_H - 30)
 
    /* ============================================================
       Memory and video
@@ -81,7 +86,32 @@ static int cursor_x = 0, cursor_y = 0;
 static bool cpu_halted = false;
 static bool rom_loaded = false;
 
-static struct font* fixed_font = NULL;
+static int fixed_font_id = -1;
+static struct viewport *saved_viewport;
+static fb_data *saved_backdrop;
+static unsigned int saved_foreground, saved_background;
+static int saved_drawmode, saved_font;
+
+static enum plugin_status apple1_cleanup(enum plugin_status status) {
+    logger_flush(&apple1_log);
+    rb->lcd_set_viewport(NULL);
+    rb->lcd_setfont(saved_font);
+    if (fixed_font_id >= 0) {
+        rb->font_unload(fixed_font_id);
+        fixed_font_id = -1;
+    }
+    rb->lcd_set_foreground(saved_foreground);
+    rb->lcd_set_background(saved_background);
+    rb->lcd_set_drawmode(saved_drawmode);
+    rb->lcd_set_backdrop(saved_backdrop);
+    rb->lcd_set_viewport(saved_viewport);
+    rb->button_clear_queue();
+#ifdef HAVE_WHEEL_POSITION
+    rb->wheel_send_events(true);
+#endif
+    return status;
+}
+
 static int char_w = 0, char_h = 0;
 static const char key_chars[] =
 "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
@@ -132,33 +162,39 @@ static char playback_buf[4096];
 static int playback_len = 0;
 static int playback_pos = 0;
 
-static const int TOP_OFFSET = 24;
-static const int BOTTOM_MARGIN = 2;
-static const int LEFT_OFFSET = 0;
+static int terminal_left, keyboard_top, keyboard_cols, keyboard_rows;
 
 /* ============================================================
    Font & UI init
    ============================================================ */
 static bool init_font(void) {
-    fixed_font = rb->font_load("/.rockbox/fonts/10-Fixed.fnt");
-    if (!fixed_font) {
-        rb->splash(HZ * 2, "Failed to load 10-Fixed.fnt");
+    fixed_font_id = rb->font_load("/.rockbox/fonts/10-Fixed.fnt");
+    if (fixed_font_id < 0) {
+        le_ui_splash(HZ * 2, "无法加载 10-Fixed.fnt 字体");
         return false;
     }
-    rb->lcd_setfont(fixed_font);
+    rb->lcd_setfont(fixed_font_id);
     int w, h;
     rb->lcd_getstringsize("M", &w, &h);
     char_w = w;
     char_h = h;
     if (char_w <= 0 || char_h <= 0) { char_w = 6; char_h = 10; }
-    cols = (SCREEN_W - LEFT_OFFSET) / char_w;
+    cols = (SCREEN_W - 2 * UI_MARGIN) / char_w;
     if (cols > MAX_COLS) cols = MAX_COLS;
-    if (cols < 10) cols = 10;
-    rows = (SCREEN_H - TOP_OFFSET - BOTTOM_MARGIN) / char_h;
-    if (rows > MAX_ROWS) rows = MAX_ROWS;
-    if (rows < 4) rows = 4;
-    if (rows > 16) rows = 16;
+    if (cols < 1) cols = 1;
+    terminal_left = (SCREEN_W - cols * char_w) / 2;
     kb_total_len = sizeof(key_chars) - 1;
+    /* Balance rows so all selectable ASCII keys remain on screen. */
+    keyboard_rows = (kb_total_len + cols - 1) / cols;
+    keyboard_cols = (kb_total_len + keyboard_rows - 1) / keyboard_rows;
+    keyboard_top = FOOTER_TOP - 4 - keyboard_rows * (char_h + 2) - 16;
+    rows = (keyboard_top - 4 - TERMINAL_TOP) / char_h;
+    if (rows > MAX_ROWS) rows = MAX_ROWS;
+    if (rows > 16) rows = 16;
+    if (rows < 1) {
+        le_ui_splash(HZ * 2, "屏幕空间不足，无法显示终端");
+        return false;
+    }
     return true;
 }
 
@@ -170,105 +206,126 @@ static char get_kb_char(int idx) {
 /* ============================================================
    Drawing functions
    ============================================================ */
-static void draw_char_at(int px, int py, char ch, uint16_t color) {
-    if (ch == ' ') return;
-    if (color != COLOR_BG) color = COLOR_TEXT;
-    char str[2] = { ch, 0 };
+/* Host labels use the shared font; the emulated screen and keys stay ASCII. */
+static void ui_text(int x, int y, const char *text, unsigned int color) {
     rb->lcd_set_foreground(color);
-    rb->lcd_setfont(fixed_font);
-    rb->lcd_putsxy(px, py, str);
+    rb->lcd_set_drawmode(DRMODE_FG);
+    le_ui_putsxy(x, y, text);
+    rb->lcd_set_drawmode(DRMODE_SOLID);
+}
+
+static void ui_box(int x, int y, int width, int height, unsigned int color) {
+    rb->lcd_set_foreground(color);
+    rb->lcd_fillrect(x, y, width, height);
 }
 
 static void render_terminal(void) {
-    int px = LEFT_OFFSET;
-    int py = TOP_OFFSET;
-    rb->lcd_set_foreground(COLOR_BG);
-    rb->lcd_fillrect(px, py, cols * char_w, rows * char_h);
+    const int px = terminal_left;
+    const int py = TERMINAL_TOP;
+    rb->lcd_setfont(fixed_font_id);
+    rb->lcd_set_drawmode(DRMODE_FG);
+    rb->lcd_set_foreground(COLOR_TEXT);
     for (int row = 0; row < rows; row++) {
-        for (int col = 0; col < cols; col++) {
-            char ch = video[row][col];
-            if (ch == 0) ch = ' ';
-            draw_char_at(px + col * char_w, py + row * char_h, ch, COLOR_TEXT);
+        char line[MAX_COLS + 1];
+        rb->memcpy(line, video[row], cols);
+        line[cols] = '\0';
+        rb->lcd_putsxy(px, py + row * char_h, line);
+    }
+    if (cursor_x >= 0 && cursor_x < cols && cursor_y >= 0 && cursor_y < rows) {
+        int shown = 0;
+        int available = cols - cursor_x;
+        if (input_len > 0) {
+            shown = input_len < available ? input_len : available;
+            int start = input_len - shown;
+            /* Pending input replaces the old glyphs, rather than overprinting. */
+            rb->lcd_set_drawmode(DRMODE_SOLID);
+            ui_box(px + cursor_x * char_w, py + cursor_y * char_h,
+                   shown * char_w, char_h, COLOR_SURFACE);
+            rb->lcd_set_drawmode(DRMODE_FG);
+            rb->lcd_set_foreground(COLOR_ACCENT);
+            for (int i = 0; i < shown; i++) {
+                char str[2] = { input_buf[start + i], 0 };
+                rb->lcd_putsxy(px + (cursor_x + i) * char_w,
+                               py + cursor_y * char_h, str);
+            }
         }
+        rb->lcd_set_drawmode(DRMODE_SOLID);
+        ui_box(px + (cursor_x + (shown < available ? shown : available - 1)) * char_w,
+               py + cursor_y * char_h + char_h - 2,
+               char_w, 1, COLOR_ACCENT);
     }
-    if (cursor_x < cols && cursor_y < rows) {
-        int cx = px + cursor_x * char_w;
-        int cy = py + cursor_y * char_h + char_h - 2;
-        rb->lcd_set_foreground(COLOR_CURSOR);
-        rb->lcd_fillrect(cx, cy, char_w, 1);
-    }
-    if (input_len > 0) {
-        int echo_x = px + cursor_x * char_w;
-        int echo_y = py + cursor_y * char_h;
-        rb->lcd_set_foreground(COLOR_TEXT);
-        for (int i = 0; i < input_len && (cursor_x + i) < cols; i++) {
-            char str[2] = { input_buf[i], 0 };
-            rb->lcd_putsxy(echo_x + i * char_w, echo_y, str);
-        }
-        int cx = echo_x + input_len * char_w;
-        int cy = echo_y + char_h - 2;
-        rb->lcd_set_foreground(COLOR_CURSOR);
-        rb->lcd_fillrect(cx, cy, char_w, 1);
-    }
+    rb->lcd_set_drawmode(DRMODE_SOLID);
 }
 
-static void render_keyboard(void)
-{
-    int i;
-    int y = SCREEN_H - 3 * char_h - 4;
-    int start_x = 0;
-    for (i = 0; i < 36; i++) {
-        char buf[2] = { key_chars[i], '\0' };
-        if (i == kb_index) { rb->lcd_set_foreground(COLOR_BG); rb->lcd_set_background(COLOR_TEXT); }
-        else { rb->lcd_set_foreground(COLOR_TEXT); rb->lcd_set_background(COLOR_BG); }
-        rb->lcd_putsxy(start_x + i * char_w, y, buf);
+static void render_keyboard(void) {
+    char selected[16];
+    char key = get_kb_char(kb_index);
+    ui_box(UI_MARGIN, keyboard_top, SCREEN_W - 2 * UI_MARGIN, 15, COLOR_SURFACE);
+    ui_text(UI_MARGIN + 3, keyboard_top, "键盘", COLOR_MUTED);
+    if (key == ' ')
+        rb->snprintf(selected, sizeof(selected), "[SPACE]");
+    else
+        rb->snprintf(selected, sizeof(selected), "[%c]", key);
+    ui_text(SCREEN_W - UI_MARGIN - 3 - le_ui_width(selected), keyboard_top + 3,
+            selected, COLOR_ACCENT);
+    rb->lcd_setfont(fixed_font_id);
+    for (int row = 0; row < keyboard_rows; row++) {
+        int first = row * keyboard_cols;
+        int count = kb_total_len - first;
+        if (count > keyboard_cols) count = keyboard_cols;
+        int x = (SCREEN_W - count * char_w) / 2;
+        int y = keyboard_top + 16 + row * (char_h + 2);
+        for (int col = 0; col < count; col++) {
+            int index = first + col;
+            char text[2] = { key_chars[index], '\0' };
+            if (index == kb_index) {
+                ui_box(x + col * char_w, y, char_w, char_h + 1, COLOR_ACCENT);
+                rb->lcd_set_foreground(COLOR_BG);
+            }
+            else
+                rb->lcd_set_foreground(COLOR_TEXT);
+            rb->lcd_set_drawmode(DRMODE_FG);
+            rb->lcd_putsxy(x + col * char_w, y, text);
+            rb->lcd_set_drawmode(DRMODE_SOLID);
+        }
     }
-    y += char_h + 2;
-    start_x = 0;
-    for (i = 36; i < 53; i++) {
-        char buf[5];
-        if (i == kb_index) { rb->lcd_set_foreground(COLOR_BG); rb->lcd_set_background(COLOR_TEXT); }
-        else { rb->lcd_set_foreground(COLOR_TEXT); rb->lcd_set_background(COLOR_BG); }
-        if (key_chars[i] == ' ') rb->snprintf(buf, sizeof(buf), "\xE2\x90\xA3");
-        else { buf[0] = key_chars[i]; buf[1] = '\0'; }
-        rb->lcd_putsxy(start_x, y, buf);
-        start_x += char_w;
-    }
-    y += char_h + 2;
-    start_x = 0;
-    for (i = 53; i < 69; i++) {
-        char buf[2] = { key_chars[i], '\0' };
-        if (i == kb_index) { rb->lcd_set_foreground(COLOR_BG); rb->lcd_set_background(COLOR_TEXT); }
-        else { rb->lcd_set_foreground(COLOR_TEXT); rb->lcd_set_background(COLOR_BG); }
-        rb->lcd_putsxy(start_x, y, buf);
-        start_x += char_w;
-    }
-    rb->lcd_set_foreground(COLOR_TEXT);
-    rb->lcd_set_background(COLOR_BG);
-    rb->lcd_update();
 }
 
 static void render_status(void) {
     char buf[64];
-    rb->lcd_set_foreground(COLOR_STATUS);
-    rb->lcd_setfont(fixed_font);
-    const char* mode_str;
-    if (playback_pos < playback_len)      mode_str = "PLY";
-    else if (cpu_halted)                  mode_str = "HLT";
-    else if (rom_loaded)                  mode_str = rom_display_name;
-    else                                  mode_str = "NO ROM";
-    rb->snprintf(buf, sizeof(buf), "PC:%04X A:%02X X:%02X Y:%02X %s",
-        cpu.pc, cpu.a, cpu.x, cpu.y, mode_str);
-    rb->lcd_puts(0, 0, buf);
-    rb->lcd_puts(0, 1, "PLAY=enter  MENU=exit");
+    const bool playing = playback_pos < playback_len;
+    const char *state = playing ? "回放" : cpu_halted ? "停机" :
+                        rom_loaded ? rom_display_name : "NO ROM";
+    ui_text(UI_MARGIN, 5, "APPLE I", COLOR_ACCENT);
+    ui_text(SCREEN_W - UI_MARGIN - le_ui_width(state), 5, state,
+            playing ? COLOR_ACCENT : cpu_halted || !rom_loaded ? COLOR_MUTED : COLOR_RUNNING);
+    ui_box(UI_MARGIN, 20, SCREEN_W - 2 * UI_MARGIN, 16, COLOR_SURFACE);
+    ui_box(UI_MARGIN, 35, SCREEN_W - 2 * UI_MARGIN, 2, COLOR_ACCENT);
+    ui_text(UI_MARGIN + 3, 20, "终端", COLOR_TEXT);
+    rb->snprintf(buf, sizeof(buf), "PC%04X A%02X X%02X Y%02X",
+                 cpu.pc, cpu.a, cpu.x, cpu.y);
+    ui_text(UI_MARGIN + 10 + le_ui_width("终端"), 23, buf, COLOR_MUTED);
+    ui_box(UI_MARGIN, FOOTER_TOP - 2, SCREEN_W - 2 * UI_MARGIN, 1, COLOR_EDGE);
+    ui_text(UI_MARGIN, FOOTER_TOP, "滚轮选字 中键输入 播放确认", COLOR_TEXT);
+    ui_text(UI_MARGIN, FOOTER_TOP + 15,
+            playing ? "右键停止回放 菜单返回" : "左键删除 H帮助 菜单返回", COLOR_MUTED);
 }
 
 static void draw_ui(void) {
-    rb->lcd_clear_display();
+    /* Shared dialogs may change every part of the LCD drawing state. */
+    rb->lcd_set_viewport(NULL);
+    rb->lcd_set_drawmode(DRMODE_SOLID);
     rb->lcd_set_background(COLOR_BG);
+    rb->lcd_set_foreground(COLOR_TEXT);
+    rb->lcd_clear_display();
+    ui_box(UI_MARGIN, TERMINAL_TOP - 1, SCREEN_W - 2 * UI_MARGIN,
+           keyboard_top - TERMINAL_TOP - 3, COLOR_SURFACE);
     render_status();
     render_terminal();
     render_keyboard();
+    rb->lcd_set_background(COLOR_BG);
+    rb->lcd_set_foreground(COLOR_TEXT);
+    rb->lcd_set_drawmode(DRMODE_SOLID);
     rb->lcd_update();
 }
 
@@ -289,13 +346,13 @@ static void video_type_char(char ch) {
     if (ch >= 32 && ch <= 126) {
         video[cursor_y][cursor_x] = ch;
         cursor_x++;
-        if (cursor_x >= MAX_COLS) {
+        if (cursor_x >= cols) {
             cursor_x = 0;
             if (cursor_y < rows - 1) cursor_y++;
             else {
                 for (int r = 1; r < rows; r++)
-                    rb->memcpy(video[r - 1], video[r], MAX_COLS);
-                rb->memset(video[rows - 1], ' ', MAX_COLS);
+                    rb->memcpy(video[r - 1], video[r], cols);
+                rb->memset(video[rows - 1], ' ', cols);
             }
         }
     }
@@ -517,7 +574,7 @@ static void init_video_text(void) {
     rb->memcpy(video[1], "PRESS SELECT TO INPUT", 21);
     rb->memcpy(video[2], "PLAY = ENTER", 12);
     cursor_x = 0;
-    cursor_y = 3;
+    cursor_y = rows > 3 ? 3 : rows - 1;
 }
 
 /* ============================================================
@@ -525,13 +582,29 @@ static void init_video_text(void) {
    ============================================================ */
 enum plugin_status apple1_run(const void* parameter) {
     (void)parameter;
+    saved_viewport = rb->lcd_set_viewport(NULL);
+    saved_font = rb->lcd_set_viewport(NULL)->font;
+    saved_foreground = rb->lcd_get_foreground();
+    saved_background = rb->lcd_get_background();
+    saved_drawmode = rb->lcd_get_drawmode();
+    saved_backdrop = rb->lcd_get_backdrop();
+    rb->lcd_set_backdrop(NULL);
+    rb->lcd_set_drawmode(DRMODE_SOLID);
+    rb->button_clear_queue();
     apple1_log_setup();
     init_input();
     int btn;
+#ifdef HAVE_WHEEL_POSITION
+    int last_wheel = -1;
+#endif
+    input_len = 0;
+    input_buf[0] = '\0';
+    playback_len = playback_pos = 0;
+    playback_buf[0] = '\0';
 
     LOG("=== Apple I Emulator START ===");
 
-    if (!init_font()) return PLUGIN_ERROR;
+    if (!init_font()) return apple1_cleanup(PLUGIN_ERROR);
 
     mos6502_init(&cpu, apple1_read, apple1_write, NULL, &apple1_log);
 
@@ -540,7 +613,7 @@ enum plugin_status apple1_run(const void* parameter) {
     le_ram_clear();
 
     rom_loaded = load_rom();
-    if (!rom_loaded) rb->splash(HZ, "ROM not found");
+    if (!rom_loaded) le_ui_splash(HZ, "未找到 ROM 文件");
 
     init_video_text();
 
@@ -562,8 +635,6 @@ enum plugin_status apple1_run(const void* parameter) {
 
     key_q_clear();
     kbd_lock_cycles = 0;
-
-    static int last_wheel = -1;
 
     while (1) {
         while (playback_pos < playback_len && !key_q_full()) {
@@ -602,31 +673,30 @@ enum plugin_status apple1_run(const void* parameter) {
         while ((btn = rb->button_get(false)) != 0) {
             if (btn & BUTTON_REL) continue;
             if (btn & BUTTON_REPEAT) continue;
+            if (rb->default_event_handler(btn) == SYS_USB_CONNECTED)
+                return apple1_cleanup(PLUGIN_USB_CONNECTED);
 
             if (btn == BUTTON_MENU) {
                 LOG("=== Apple I Emulator EXIT ===");
-                logger_flush(&apple1_log);
-#ifdef HAVE_WHEEL_POSITION
-                rb->wheel_send_events(true);
-#endif
-                return PLUGIN_OK;
+                return apple1_cleanup(PLUGIN_OK);
             }
             if (btn == BUTTON_PLAY) {
+                input_buf[input_len] = '\0';
                 if (playback_pos < playback_len) {
                     /* playback in progress */
                 }
                 else if (input_len == 1 && input_buf[0] == 'S') {
-                    save_state();
+                    le_ui_splash(HZ, save_state() ? "状态已保存" : "保存失败");
                     input_len = 0;
                     key_q_push('\r');
                 }
                 else if (input_len == 1 && input_buf[0] == 'R') {
-                    restore_state();
+                    le_ui_splash(HZ, restore_state() ? "状态已恢复" : "没有可用存档");
                     input_len = 0;
                     key_q_push('\r');
                 }
                 else if (input_len == 1 && input_buf[0] == 'P') {
-                    load_program();
+                    le_ui_splash(HZ, load_program() ? "正在载入程序" : "未找到程序文件");
                     input_len = 0;
                 }
                 else if (input_len > 2 && input_buf[0] == 'P' && input_buf[1] == ' ') {
@@ -635,10 +705,10 @@ enum plugin_status apple1_run(const void* parameter) {
                     if (space_pos < input_len) {
                         char path[128];
                         rb->snprintf(path, sizeof(path), "/lemon_computer_emu/programs/apple/apple1/%s", input_buf + space_pos);
-                        load_program_from_path(path);
+                        le_ui_splash(HZ, load_program_from_path(path) ? "正在载入程序" : "未找到程序文件");
                     }
                     else {
-                        load_program();
+                        le_ui_splash(HZ, load_program() ? "正在载入程序" : "未找到程序文件");
                     }
                     input_len = 0;
                 }
@@ -668,6 +738,7 @@ enum plugin_status apple1_run(const void* parameter) {
 
                     input_len = 0;
                     if (ok) {
+                        rom_loaded = true;
                         for (int r = 0; r < MAX_ROWS; r++) rb->memset(video[r], ' ', MAX_COLS);
                         cursor_x = 0;
                         cursor_y = 0;
@@ -679,18 +750,18 @@ enum plugin_status apple1_run(const void* parameter) {
                         playback_pos = playback_len = 0;
                         LOG("LOAD command OK: %s", arg);
                         if (rb->strcmp(arg, "MS") == 0) {
-                            terminal_print("\rMS-BASIC LOADED\r> ");
+                            le_ui_splash(HZ, "MS-BASIC 已加载");
                         }
                         else if (rb->strcmp(arg, "APPLE2") == 0) {
-                            terminal_print("\rKRUSADER LOADED\r> ");
+                            le_ui_splash(HZ, "Krusader 已加载");
                         }
                         else {
-                            terminal_print("\rAPPLE BASIC LOADED\r> ");
+                            le_ui_splash(HZ, "Apple BASIC 已加载");
                         }
                     }
                     else {
                         LOG("LOAD command FAILED");
-                        terminal_print("\rROM NOT FOUND\r> ");
+                        le_ui_splash(HZ, "未找到 ROM 文件");
                     }
                 }
                 else if (input_len == 2 && input_buf[0] == 'L' && input_buf[1] == 'P') {
@@ -712,18 +783,37 @@ enum plugin_status apple1_run(const void* parameter) {
                         terminal_print("> ");
                     }
                     else {
-                        terminal_print("\rERROR: CANNOT OPEN DIR\r> ");
+                        le_ui_splash(HZ, "无法打开程序目录");
                     }
                     LOG("LP command executed");
                 }
                 else if (input_len == 1 && input_buf[0] == 'A') {
                     input_len = 0;
-                    terminal_print("\rApple I Emulator For Rockbox\rby LemonStudio\rThis is open-source software\rCommercial use prohibited\rLicense: GPLv3\r> ");
+                    le_ui_splash(HZ * 3, "Rockbox 的 Apple I 模拟器\n作者：LemonStudio\n开源软件；禁止商业使用\n许可证：GPLv3");
                     LOG("ABOUT command executed");
                 }
                 else if (input_len == 1 && input_buf[0] == 'H') {
                     input_len = 0;
-                    terminal_print("\rA - About this emulator\rH - Help (commands)\rS - Save state to file\rR - Restore state from file\rP <File name> - Load program from txt\rLP - List all programs\rLOAD [APPLE|APPLE2|MS] - Load ROM\rCC <ABBR> - Check Character (BanG Dream!)\rRST - Reset and clear RAM\rEX - Exit\r> ");
+                    static const char * const lines[] = {
+                        "Apple I 快捷命令", "输入命令后按播放键确认。",
+                        "滚轮选字符，中键输入。", "左键删除；无输入时发下划线。",
+                        "右键停止回放或进入监控器。", "A：关于；H：帮助。",
+                        "S：保存；R：恢复存档。", "P [文件名]：加载文本程序。",
+                        "LP：列出全部程序。", "LOAD APPLE：Apple BASIC。",
+                        "LOAD APPLE2：Krusader。", "LOAD MS：微软 BASIC。",
+                        "CC 缩写：查询角色。", "B：BanG Dream! 彩蛋。",
+                        "RST：复位并清空内存。", "EX 或菜单键：返回电脑列表。"
+                    };
+#ifdef HAVE_WHEEL_POSITION
+                    rb->wheel_send_events(true);
+#endif
+                    enum plugin_status status = le_ui_help(lines,
+                        sizeof(lines) / sizeof(lines[0]));
+#ifdef HAVE_WHEEL_POSITION
+                    rb->wheel_send_events(false);
+                    last_wheel = -1;
+#endif
+                    if (status != PLUGIN_OK) return apple1_cleanup(status);
                     LOG("HELP command executed");
                 }
                 else if (input_len == 3 && input_buf[0] == 'R' && input_buf[1] == 'S' && input_buf[2] == 'T') {
@@ -741,13 +831,9 @@ enum plugin_status apple1_run(const void* parameter) {
                     LOG("RST command executed");
                 }
                 else if (input_len == 2 && input_buf[0] == 'E' && input_buf[1] == 'X') {
-                    terminal_print("Exiting...");
+                    le_ui_splash(HZ / 2, "正在返回电脑列表…");
                     LOG("EXIT BY USER COMMAND");
-                    logger_flush(&apple1_log);
-#ifdef HAVE_WHEEL_POSITION
-                    rb->wheel_send_events(true);
-#endif
-                    return PLUGIN_OK;
+                    return apple1_cleanup(PLUGIN_OK);
                 }
                 else if (input_len == 1 && input_buf[0] == 'B') {
                     /* Easter egg: restored from the August 2026 revision */
@@ -811,7 +897,7 @@ enum plugin_status apple1_run(const void* parameter) {
                     else if (rb->strcmp(abbr, "SOYO") == 0) { band = "MyGO!!!!!"; name = "Nagasaki Soyo"; }
                     else if (rb->strcmp(abbr, "RANA") == 0) { band = "MyGO!!!!!"; name = "Kaname Raana"; }
                     else {
-                        terminal_print("\rUNKNOWN ABBR\r> ");
+                        le_ui_splash(HZ * 2, "未找到这个角色缩写");
                         LOG("CC command: unknown abbreviation '%s'", abbr);
                     }
 
@@ -859,6 +945,7 @@ enum plugin_status apple1_run(const void* parameter) {
             else if (btn == BUTTON_LEFT) {
                 if (input_len > 0) {
                     input_len--;
+                    input_buf[input_len] = '\0';
                 }
                 else {
                     key_q_push('_');
@@ -884,6 +971,7 @@ enum plugin_status apple1_run(const void* parameter) {
                     char ch = get_kb_char(kb_index);
                     if (input_len < (int)sizeof(input_buf) - 1) {
                         input_buf[input_len++] = ch;
+                        input_buf[input_len] = '\0';
                     }
                 }
             }

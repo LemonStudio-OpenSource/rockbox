@@ -3,16 +3,17 @@
 #include "plugin.h"
 #include "../core/logger.h"
 #include "../core/mempool.h"
+#include "../core/ui.h"
 #include "a2core.h"
 #include "a2video.h"
 
 /* ============================================================
    Apple II emulator for Rockbox (UI layer)
 
-   Layout (320x240):
-     0   - 12   status bar (1 line, 10-Fixed)
-     12  - 204  Apple II video (320x192, full frame)
-     204 - 240  virtual keyboard (3 rows x 12px, 10-Fixed)
+   Layout: separate host header, native-size 09-Fixed text or
+   aspect-fitted graphics, plus the existing keyboard and action hints.
+   Start with all 40x24 text cells visible; SELECT opens the keyboard.
+   The V cell on the 123 page returns to the complete video view.
 
    Keyboard: keys go into a FIFO and are fed to the Apple II
    keyboard latch when it is free. BACKSPACE sends 0x08 0x20 0x08
@@ -67,48 +68,100 @@ static bool load_rom(void) {
     if (fd < 0) return false;
     off_t size = rb->ffilesize(fd);
     LOG("ROM size %ld", (long)size);
-    /* le_rom[] is the shared ROM staging area from core/mempool.h */
-    uint32_t rd = size;
-    if (rd > sizeof(le_rom)) {
-        rb->lseek(fd, size - (off_t)sizeof(le_rom), SEEK_SET);
-        rd = sizeof(le_rom);
+    if (size <= 0) {
+        rb->close(fd);
+        return false;
     }
-    rb->read(fd, le_rom, rd);
+    /* le_rom[] is the shared ROM staging area from core/mempool.h */
+    uint32_t rd;
+    if (size > (off_t)sizeof(le_rom)) {
+        off_t offset = size - (off_t)sizeof(le_rom);
+        if (rb->lseek(fd, offset, SEEK_SET) != offset) {
+            rb->close(fd);
+            return false;
+        }
+        rd = sizeof(le_rom);
+    } else {
+        rd = (uint32_t)size;
+    }
+    if (rb->read(fd, le_rom, rd) != (ssize_t)rd) {
+        rb->close(fd);
+        return false;
+    }
     rb->close(fd);
     a2_load_rom(le_rom, rd);
     return true;
 }
 
 /* ============================================================
-   Screen layout (320x240)
+   Host layout; the emulated framebuffer and palette stay unchanged.
    ============================================================ */
-#define VIDEO_W   320
-#define VIDEO_TOP 12
-#define VIDEO_H   192
-#define KEY_TOP   (VIDEO_TOP + VIDEO_H)   /* 204 */
-#define KEY_H     12
-#define KEY_ROWS  3
-#define KEY_COLS  20
-#define KEY_TOTAL (KEY_ROWS * KEY_COLS)
-#define KB_PAGES  3
+#define VIDEO_W       A2_FB_W
+#define VIDEO_H       A2_FB_H
+#define VIDEO_TOP     22
+#define FOOTER_TOP    (LCD_HEIGHT - 17)
+#define KEY_H         12
+#define KEY_ROWS      3
+#define KEY_COLS      20
+#define KEY_TOP       (FOOTER_TOP - KEY_ROWS * KEY_H - 3)
+#define KEY_LABEL_TOP (KEY_TOP - 17)
+#define KEY_TOTAL     (KEY_ROWS * KEY_COLS)
+#define KB_PAGES      3
 
-#define COLOR_BG      0x0000
-#define COLOR_TEXT    0xFFFF
-#define COLOR_STATUS  0xFFFF
-#define COLOR_KEY_SEL 0xFFFF
+#define COLOR_BG      LCD_RGBPACK(12, 19, 29)
+#define COLOR_SURFACE LCD_RGBPACK(23, 36, 51)
+#define COLOR_EDGE    LCD_RGBPACK(49, 68, 86)
+#define COLOR_TEXT    LCD_RGBPACK(232, 238, 242)
+#define COLOR_MUTED   LCD_RGBPACK(147, 166, 181)
+#define COLOR_ACCENT  LCD_RGBPACK(242, 179, 95)
 
 /* ============================================================
    Font
    ============================================================ */
-static struct font *fixed_font = NULL;
+static int fixed_font_id = -1;
+static int text_cell_w = 6, text_cell_h = 9;
+static struct viewport *saved_viewport;
+static fb_data *saved_backdrop;
+static unsigned int saved_foreground, saved_background;
+static int saved_drawmode, saved_font;
+
+static enum plugin_status apple2_cleanup(enum plugin_status status) {
+    logger_flush(&apple2_log);
+    rb->lcd_set_viewport(NULL);
+    rb->lcd_setfont(saved_font);
+    if (fixed_font_id >= 0) {
+        rb->font_unload(fixed_font_id);
+        fixed_font_id = -1;
+    }
+    rb->lcd_set_drawmode(saved_drawmode);
+    rb->lcd_set_foreground(saved_foreground);
+    rb->lcd_set_background(saved_background);
+    rb->lcd_set_backdrop(saved_backdrop);
+    rb->lcd_set_viewport(saved_viewport);
+    rb->button_clear_queue();
+#ifdef HAVE_WHEEL_POSITION
+    rb->wheel_send_events(true);
+#endif
+    return status;
+}
 
 static bool init_font(void) {
-    fixed_font = rb->font_load("/.rockbox/fonts/10-Fixed.fnt");
-    if (!fixed_font) {
-        rb->splash(HZ * 2, "Font not found");
-        return false;
+    fixed_font_id = rb->font_load("/.rockbox/fonts/09-Fixed.fnt");
+    if (fixed_font_id >= 0) {
+        struct font *font = rb->font_get(fixed_font_id);
+        if (font->maxwidth != 6 || font->height != 9 || font->depth != 0) {
+            rb->font_unload(fixed_font_id);
+            fixed_font_id = -1;
+        }
     }
-    rb->lcd_setfont(fixed_font);
+    if (fixed_font_id < 0) {
+        le_ui_splash(HZ * 2, "未找到有效 09-Fixed，使用系统字体");
+        fixed_font_id = FONT_SYSFIXED;
+    }
+    struct font *font = rb->font_get(fixed_font_id);
+    text_cell_w = font->maxwidth;
+    text_cell_h = font->height;
+    rb->lcd_setfont(fixed_font_id);
     return true;
 }
 
@@ -117,6 +170,8 @@ static bool init_font(void) {
    ============================================================ */
 static int kb_page = 0;
 static int kb_index = 0;
+static bool video_view;
+static const char * const kb_names[KB_PAGES] = { "ABC", "123", "SYM" };
 
 static const char kb_page_upper[KEY_ROWS][KEY_COLS + 1] = {
     "ABCDEFGHIJKLMNOPQRST",
@@ -140,6 +195,8 @@ static const char (*kb_layouts[KB_PAGES])[KEY_COLS + 1] = {
 
 static char kb_get(int r, int c) { return kb_layouts[kb_page][r][c]; }
 static int kb_cell_page(int r, int c) { return (r == 2 && c == 19); }
+/* This was a NUL/no-op cell; no existing ASCII key is replaced. */
+static int kb_cell_video(int r, int c) { return (kb_page == 1 && r == 0 && c == 19); }
 static int kb_cell_space(int r, int c){ return (kb_page == 0
                                               && r == 1 && c == 6); }
 
@@ -173,6 +230,7 @@ static inline void key_q_clear(void) { key_q_head = key_q_tail = 0; }
    ============================================================ */
 static char shadow_buf[128];
 static int  shadow_len = 0;
+static enum plugin_status command_status;
 
 /* ============================================================
    Playback for P / LOAD
@@ -295,11 +353,11 @@ static void cc_lookup(const char *abbr) {
             char out[128];
             rb->snprintf(out, sizeof(out), "%s - %s", table[i].band,
                          table[i].name);
-            rb->splash(HZ * 3, out);
+            le_ui_splash(HZ * 3, out);
             return;
         }
     }
-    rb->splash(HZ * 2, "UNKNOWN ABBR");
+    le_ui_splash(HZ * 2, "未找到这个角色缩写");
 }
 
 /* ============================================================
@@ -318,24 +376,25 @@ static void erase_typed(void) {
    Handle PLAY / short commands
    ============================================================ */
 static bool handle_play(void) {
+    shadow_buf[shadow_len] = '\0';
     if (shadow_len == 1 && shadow_buf[0] == 'S') {
         erase_typed();
-        if (save_state()) rb->splash(HZ, "SAVED");
-        else              rb->splash(HZ, "SAVE FAIL");
+        if (save_state()) le_ui_splash(HZ, "状态已保存");
+        else              le_ui_splash(HZ, "保存失败");
         return false;
     }
     if (shadow_len == 1 && shadow_buf[0] == 'R') {
         erase_typed();
-        if (restore_state()) rb->splash(HZ, "RESTORED");
-        else                 rb->splash(HZ, "NO STATE");
+        if (restore_state()) le_ui_splash(HZ, "状态已恢复");
+        else                 le_ui_splash(HZ, "没有可用存档");
         return false;
     }
     if (shadow_len == 1 && shadow_buf[0] == 'P') {
         erase_typed();
         if (load_program_from_path("/lemon_computer_emu/programs/apple/apple2/apple2_program.txt"))
-            rb->splash(HZ, "LOADING");
+            le_ui_splash(HZ, "正在载入程序");
         else
-            rb->splash(HZ, "NO FILE");
+            le_ui_splash(HZ, "未找到程序文件");
         return false;
     }
     if (shadow_len > 2 && shadow_buf[0] == 'P' &&
@@ -344,8 +403,8 @@ static bool handle_play(void) {
         rb->snprintf(path, sizeof(path), "/lemon_computer_emu/programs/apple/apple2/%s", shadow_buf +
             2);
         erase_typed();
-        if (load_program_from_path(path)) rb->splash(HZ, "LOADING");
-        else                              rb->splash(HZ, "NO FILE");
+        if (load_program_from_path(path)) le_ui_splash(HZ, "正在载入程序");
+        else                              le_ui_splash(HZ, "未找到程序文件");
         return false;
     }
     if (shadow_len == 2 && shadow_buf[0] == 'L' && shadow_buf[1]
@@ -370,18 +429,36 @@ static bool handle_play(void) {
             }
             rb->closedir(dir);
         } else {
-            rb->splash(HZ * 2, "NO PROG DIR");
+            le_ui_splash(HZ * 2, "找不到程序目录");
         }
         return false;
     }
     if (shadow_len == 1 && shadow_buf[0] == 'A') {
         erase_typed();
-        rb->splash(HZ * 3, "Apple II for Rockbox");
+        le_ui_splash(HZ * 3, "Rockbox 的 Apple II 模拟器");
         return false;
     }
     if (shadow_len == 1 && shadow_buf[0] == 'H') {
         erase_typed();
-        rb->splash(HZ * 3, "S R P LP A H RST EX B CC");
+        static const char * const lines[] = {
+            "Apple II 操作指南", "输入命令后按播放键确认。", "",
+            "滚轮选键，中键输入。", "PG 或 > 切换三页键盘。",
+            "SP 或 _ 输入空格。", "左键退格；右键复位。",
+            "123 页右上角 V：完整视频。", "视频视图中键打开键盘。",
+            "文字使用 09-Fixed 原尺寸。", "键盘视图文字跟随光标。", "",
+            "S：保存；R：恢复存档。", "P：加载默认文本程序。",
+            "P 文件名：加载指定程序。", "LP：列出全部程序。",
+            "A：关于；H：帮助。", "RST：复位；EX：退出。",
+            "B：BanG Dream! 彩蛋。", "CC 缩写：查询角色。",
+            "菜单键直接返回电脑列表。"
+        };
+#ifdef HAVE_WHEEL_POSITION
+        rb->wheel_send_events(true);
+#endif
+        command_status = le_ui_help(lines, sizeof(lines) / sizeof(lines[0]));
+#ifdef HAVE_WHEEL_POSITION
+        rb->wheel_send_events(false);
+#endif
         return false;
     }
     if (shadow_len == 3 && shadow_buf[0] == 'R' && shadow_buf[1]
@@ -390,7 +467,7 @@ static bool handle_play(void) {
         a2_reset();
         key_q_clear();
         playback_pos = playback_len = 0;
-        rb->splash(HZ, "RESET");
+        le_ui_splash(HZ, "已复位");
         return false;
     }
     if (shadow_len == 2 && shadow_buf[0] == 'E' && shadow_buf[1]
@@ -400,7 +477,7 @@ static bool handle_play(void) {
     }
     if (shadow_len == 1 && shadow_buf[0] == 'B') {
         erase_typed();
-        rb->splash(HZ * 2, "Yes! BanG Dream!");
+        le_ui_splash(HZ * 2, "Yes! BanG Dream!");
         return false;
     }
     if (shadow_len >= 2 && shadow_buf[0] == 'C' &&
@@ -419,54 +496,188 @@ static bool handle_play(void) {
 /* ============================================================
    UI
    ============================================================ */
+/* Host labels use the shared CJK font; keys and video stay ASCII. */
+static void text_at(int x, int y, const char *text, unsigned int color) {
+    rb->lcd_set_foreground(color);
+    rb->lcd_set_drawmode(DRMODE_FG);
+    le_ui_putsxy(x, y, text);
+    rb->lcd_set_drawmode(DRMODE_SOLID);
+}
+
+static void box(int x, int y, int w, int h, unsigned int color) {
+    rb->lcd_set_foreground(color);
+    rb->lcd_fillrect(x, y, w, h);
+}
+
 static void draw_status(void) {
     char buf[64];
-    rb->lcd_set_foreground(COLOR_STATUS);
-    rb->snprintf(buf, sizeof(buf), "Apple II PC:%04X", a2_get_pc());
-    rb->lcd_puts(0, 0, buf);
+    const char *mode = a2_sw_text ? "TEXT" : a2_sw_hires ? "HIRES" : "LORES";
+    text_at(6, 5, "APPLE II", COLOR_ACCENT);
+    if (video_view && a2_sw_text)
+        text_at(64, 5, "中键:键盘", COLOR_MUTED);
+    rb->snprintf(buf, sizeof(buf), "%s%s PC:%04X", mode,
+                 !a2_sw_text && a2_sw_mixed ? "+M" : "", a2_get_pc());
+    text_at(LCD_WIDTH - 6 - le_ui_width(buf), 5, buf, COLOR_MUTED);
+    box(6, 19, LCD_WIDTH - 12, 1, COLOR_EDGE);
 }
 
 static void draw_keyboard(void) {
     int r, c;
+    char heading[64];
+    const char *hint = kb_page == 1 ? "V视频 中键打开" : "左删 右复位 H帮助";
+    rb->snprintf(heading, sizeof(heading), "键盘 %s %d/3", kb_names[kb_page],
+                 kb_page + 1);
+    text_at(6, KEY_LABEL_TOP, heading, COLOR_ACCENT);
+    /* Shorten labels for the 220px screen instead of overlapping them. */
+    if (le_ui_width(heading) + le_ui_width(hint) + 20 > LCD_WIDTH)
+        hint = "左删 右复位";
+    text_at(LCD_WIDTH - 6 - le_ui_width(hint), KEY_LABEL_TOP, hint, COLOR_MUTED);
+    rb->lcd_setfont(fixed_font_id);
     for (r = 0; r < KEY_ROWS; r++) {
         int ly = KEY_TOP + r * KEY_H;
         for (c = 0; c < KEY_COLS; c++) {
-            char buf2[4];
-            int lx = c * (320 / KEY_COLS);
-            int sel = (r * KEY_COLS + c == kb_index);
+            char label[4];
+            int lx = 6 + c * (LCD_WIDTH - 12) / KEY_COLS;
+            int cw = 6 + (c + 1) * (LCD_WIDTH - 12) / KEY_COLS - lx;
+            bool sel = (r * KEY_COLS + c == kb_index);
+            int tw;
             if (kb_cell_page(r, c)) {
-                buf2[0] = 'P'; buf2[1] = 'G'; buf2[2] = '\0';
+                rb->strlcpy(label, cw < 12 ? ">" : "PG", sizeof(label));
             } else if (kb_cell_space(r, c)) {
-                buf2[0] = 'S'; buf2[1] = 'P'; buf2[2] = '\0';
+                rb->strlcpy(label, cw < 12 ? "_" : "SP", sizeof(label));
+            } else if (kb_cell_video(r, c)) {
+                rb->strlcpy(label, "V", sizeof(label));
             } else {
                 char ch = kb_get(r, c);
-                buf2[0] = ch ? ch : ' ';
-                buf2[1] = '\0';
+                label[0] = ch ? ch : ' ';
+                label[1] = '\0';
             }
-
-            if (sel) {
-                rb->lcd_set_foreground(COLOR_BG);
-                rb->lcd_set_background(COLOR_KEY_SEL);
-            } else {
-                rb->lcd_set_foreground(COLOR_TEXT);
-                rb->lcd_set_background(COLOR_BG);
-            }
-            rb->lcd_putsxy(lx, ly, buf2);
+            box(lx, ly, cw - 1, KEY_H - 1,
+                sel ? COLOR_ACCENT : COLOR_SURFACE);
+            rb->lcd_set_foreground(sel ? COLOR_BG : COLOR_TEXT);
+            rb->lcd_set_drawmode(DRMODE_FG);
+            tw = rb->font_getstringsize((const unsigned char *)label,
+                                        NULL, NULL, fixed_font_id);
+            rb->lcd_putsxy(lx + (cw - 1 - tw) / 2, ly + 1,
+                           (const unsigned char *)label);
+            rb->lcd_set_drawmode(DRMODE_SOLID);
         }
     }
-    rb->lcd_set_foreground(COLOR_TEXT);
+}
+
+/* Read the actual Apple II text page, never a scaled bitmap of its glyphs.
+ * The II+ has 64 glyphs: bits 0..5 select @.._ / space..?, while bits
+ * 6..7 select inverse, flashing or normal video, not lowercase ASCII. */
+static void draw_text_rows(int first_row, int rows, int y) {
+    int base = a2_sw_page2 ? 0x0800 : 0x0400;
+    int x = (LCD_WIDTH - 40 * text_cell_w) / 2;
+    bool flash_inverse = ((*rb->current_tick / (HZ / 4)) & 1) != 0;
+    unsigned int phosphor = LCD_RGBPACK(8, 252, 120);
+    rb->lcd_setfont(fixed_font_id);
+    rb->lcd_set_drawmode(DRMODE_SOLID);
+    for (int row = first_row; row < first_row + rows; row++) {
+        int offset = ((row & 7) << 7) | ((row >> 3) * 0x28);
+        for (int col = 0; col < 40; ) {
+            int start = col, len = 0;
+            unsigned char glyphs[41];
+            uint8_t b = le_ram[base + offset + col];
+            bool inverse = b < 0x40 || (b < 0x80 && flash_inverse);
+            /* Batch equal attributes into runs to keep iPod redraws cheap. */
+            do {
+                glyphs[len++] = a2_text_char(b);
+                if (++col == 40) break;
+                b = le_ram[base + offset + col];
+            } while (inverse == (b < 0x40 || (b < 0x80 && flash_inverse)));
+            glyphs[len] = 0;
+            rb->lcd_set_foreground(inverse ? LCD_RGBPACK(0, 0, 0) : phosphor);
+            rb->lcd_set_background(inverse ? phosphor : LCD_RGBPACK(0, 0, 0));
+            rb->lcd_putsxy(x + start * text_cell_w,
+                           y + (row - first_row) * text_cell_h, glyphs);
+        }
+    }
     rb->lcd_set_background(COLOR_BG);
 }
 
-static void draw_ui(void) {
-    rb->lcd_clear_display();
-    rb->lcd_set_background(COLOR_BG);
-    draw_status();
+static void draw_video(void) {
+    int bottom = video_view ? FOOTER_TOP - 3 : KEY_LABEL_TOP - 3;
+    int available, width, height, x, y;
+    if (a2_sw_text) {
+        /* 09-Fixed is 6x9: all 40x24 cells fit at 240x216. The full
+         * text view uses the footer area too, keeping the host header. */
+        if (video_view)
+            bottom = LCD_HEIGHT;
+        available = bottom - VIDEO_TOP;
+        int rows = available / text_cell_h;
+        if (rows > 24) rows = 24;
+        if (rows <= 0) return;
+        /* Monitor CV ($25) keeps the input line visible with the keyboard.
+         * The complete view always displays every row of the text page. */
+        int first = (int)le_ram[0x25] - rows + 1;
+        if (first < 0) first = 0;
+        if (first > 24 - rows) first = 24 - rows;
+        y = VIDEO_TOP + (available - rows * text_cell_h) / 2;
+        draw_text_rows(first, rows, y);
+        return;
+    }
+
+    bool mixed = a2_sw_mixed != 0;
+    int source_h = mixed ? 160 : VIDEO_H;
+    int text_y = bottom - 4 * text_cell_h;
+    if (mixed)
+        bottom = text_y;
+    available = bottom - VIDEO_TOP;
+    width = LCD_WIDTH < VIDEO_W ? LCD_WIDTH : VIDEO_W;
+    height = width * source_h / VIDEO_W;
+    if (available <= 0 || width <= 0)
+        return;
+    if (height > available) {
+        height = available;
+        width = height * VIDEO_W / source_h;
+    }
+    if (width <= 0 || height <= 0)
+        return;
     a2_render_video();
-    rb->lcd_bitmap_part(le_fb, 0, 0, VIDEO_W, 0, VIDEO_TOP, VIDEO_W,
-                        VIDEO_H);
-    rb->lcd_update_rect(0, VIDEO_TOP, VIDEO_W, VIDEO_H);
-    draw_keyboard();
+    /* Graphics keep their existing source colors. In mixed mode, sample
+     * only the 160 graphic lines; draw the four text rows independently
+     * with the same native-size font as TEXT, without dropping strokes. */
+    if (width != VIDEO_W || height != source_h) {
+        for (y = 0; y < height; y++) {
+            int source = (y * source_h / height) * VIDEO_W;
+            for (x = 0; x < width; x++)
+                le_fb[y * width + x] = le_fb[source + x * VIDEO_W / width];
+        }
+    }
+    x = (LCD_WIDTH - width) / 2;
+    y = VIDEO_TOP + (available - height) / 2;
+    if (x > 0) {
+        rb->lcd_set_foreground(COLOR_EDGE);
+        rb->lcd_drawrect(x - 1, y - 1, width + 2, height + 2);
+    }
+    rb->lcd_bitmap_part(le_fb, 0, 0, width, x, y, width, height);
+    if (mixed)
+        draw_text_rows(20, 4, text_y);
+}
+
+static void draw_ui(void) {
+    const char *hint;
+    rb->lcd_set_viewport(NULL);
+    rb->lcd_set_drawmode(DRMODE_SOLID);
+    rb->lcd_set_background(COLOR_BG);
+    rb->lcd_clear_display();
+    draw_status();
+    draw_video();
+    if (video_view) {
+        hint = "中键打开键盘 菜单返回列表";
+    } else {
+        draw_keyboard();
+        hint = "滚轮选键 中键输入 播放确认 菜单返回";
+        if (le_ui_width(hint) > LCD_WIDTH - 12)
+            hint = "滚轮选 中键输 播放确认 菜单";
+    }
+    if (!(video_view && a2_sw_text)) {
+        box(6, FOOTER_TOP - 2, LCD_WIDTH - 12, 1, COLOR_EDGE);
+        text_at(6, FOOTER_TOP, hint, COLOR_MUTED);
+    }
     rb->lcd_update();
 }
 
@@ -479,17 +690,27 @@ static int last_wheel = -1;
 
 enum plugin_status apple2_run(const void *parameter) {
     (void)parameter;
+    saved_viewport = rb->lcd_set_viewport(NULL);
+    /* Save the default viewport we draw into, even if the caller used another. */
+    struct viewport *lcd_vp = rb->lcd_set_viewport(NULL);
+    saved_font = lcd_vp ? lcd_vp->font : FONT_UI;
+    saved_foreground = rb->lcd_get_foreground();
+    saved_background = rb->lcd_get_background();
+    saved_drawmode = rb->lcd_get_drawmode();
+    saved_backdrop = rb->lcd_get_backdrop();
+    rb->lcd_set_backdrop(NULL);
+    rb->button_clear_queue();
     log_init();
 
 #ifdef HAVE_WHEEL_POSITION
+    last_wheel = -1;
     rb->wheel_send_events(false);
 #endif
 
     LOG("=== Apple II START ===");
 
     if (!init_font()) {
-        logger_flush(&apple2_log);
-        return PLUGIN_ERROR;
+        return apple2_cleanup(PLUGIN_ERROR);
     }
 
     /* the RAM image is shared with the other emulators, so wipe whatever
@@ -497,14 +718,17 @@ enum plugin_status apple2_run(const void *parameter) {
     le_ram_clear();
 
     if (!load_rom()) {
-        rb->splash(HZ * 2, "ROM not found");
-        logger_flush(&apple2_log);
-        return PLUGIN_ERROR;
+        le_ui_splash(HZ * 2, "未找到 ROM 文件");
+        return apple2_cleanup(PLUGIN_ERROR);
     }
 
     a2_init(&apple2_log);
     a2_reset();
     shadow_len = 0;
+    command_status = PLUGIN_OK;
+    kb_page = kb_index = 0;
+    /* Start with every text row visible at native font size. */
+    video_view = true;
     playback_len = playback_pos = 0;
     key_q_clear();
 
@@ -524,7 +748,7 @@ enum plugin_status apple2_run(const void *parameter) {
 
 #ifdef HAVE_WHEEL_POSITION
         int wheel = rb->wheel_status();
-        if (wheel >= 0 && last_wheel >= 0) {
+        if (!video_view && wheel >= 0 && last_wheel >= 0) {
             int delta = wheel - last_wheel;
             if (delta < -48) delta += 96;
             else if (delta > 48) delta -= 96;
@@ -542,27 +766,30 @@ enum plugin_status apple2_run(const void *parameter) {
         while ((btn = rb->button_get(false)) != 0) {
             if (btn & BUTTON_REL) continue;
             if (btn & BUTTON_REPEAT) continue;
+            if (rb->default_event_handler(btn) == SYS_USB_CONNECTED)
+                return apple2_cleanup(PLUGIN_USB_CONNECTED);
 
             if (btn == BUTTON_MENU) {
                 LOG("=== Apple II EXIT ===");
-                logger_flush(&apple2_log);
-#ifdef HAVE_WHEEL_POSITION
-                rb->wheel_send_events(true);
-#endif
-                return PLUGIN_OK;
+                return apple2_cleanup(PLUGIN_OK);
             }
             if (btn == BUTTON_PLAY) {
                 if (handle_play()) {
-                    logger_flush(&apple2_log);
-#ifdef HAVE_WHEEL_POSITION
-                    rb->wheel_send_events(true);
-#endif
-                    return PLUGIN_OK;
+                    return apple2_cleanup(PLUGIN_OK);
                 }
+                if (command_status != PLUGIN_OK)
+                    return apple2_cleanup(command_status);
+#ifdef HAVE_WHEEL_POSITION
+                last_wheel = -1;
+#endif
             } else if (btn == BUTTON_SELECT) {
                 int r = kb_index / KEY_COLS;
                 int c = kb_index % KEY_COLS;
-                if (kb_cell_page(r, c)) {
+                if (video_view) {
+                    video_view = false;
+                } else if (kb_cell_video(r, c)) {
+                    video_view = true;
+                } else if (kb_cell_page(r, c)) {
                     kb_page = (kb_page + 1) % KB_PAGES;
                 } else if (kb_cell_space(r, c)) {
                     key_q_push(' ');
@@ -587,9 +814,11 @@ enum plugin_status apple2_run(const void *parameter) {
                 shadow_len = 0;
                 a2_reset();
             } else if (btn == BUTTON_SCROLL_FWD) {
+                if (video_view) continue;
                 kb_index++;
                 if (kb_index >= KEY_TOTAL) kb_index = 0;
             } else if (kb_index >= 0 && btn == BUTTON_SCROLL_BACK) {
+                if (video_view) continue;
                 kb_index--;
                 if (kb_index < 0) kb_index = KEY_TOTAL - 1;
             }

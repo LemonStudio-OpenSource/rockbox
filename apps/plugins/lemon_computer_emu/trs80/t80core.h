@@ -41,6 +41,10 @@ void trs80_reset(void);
 /* step one instruction; returns number of T-states, or 0 on halt */
 int trs80_step(void);
 
+/* Display invalidation also covers direct RAM restore and reset. */
+int trs80_video_dirty(void);
+void trs80_video_clean(void);
+
 /* register readouts for the UI status bar */
 uint16_t trs80_get_pc(void);
 uint8_t  trs80_get_a(void);

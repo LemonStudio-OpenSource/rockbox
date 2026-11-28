@@ -38,6 +38,10 @@ extern uint16_t le_fb[LE_FB_W * LE_FB_H];
  * previously emulated computer can never show up as garbage. */
 void le_ram_clear(void);
 
+/* Called only after the active machine has stopped and flushed its log.
+ * Also releases the Altair RX queue (le_rom) and terminal (le_fb). */
+void le_pool_clear(void);
+
 /* Claim the leftover plugin buffer as a log scratch area.  All three
  * emulators reuse the same area because they never run concurrently.
  * Returns the internal fallback buffer when the plugin buffer is

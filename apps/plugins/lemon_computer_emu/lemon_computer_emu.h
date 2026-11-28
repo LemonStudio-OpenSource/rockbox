@@ -7,5 +7,6 @@
 enum plugin_status apple1_run(const void* parameter);
 enum plugin_status apple2_run(const void* parameter);
 enum plugin_status trs80_run(const void* parameter);
+enum plugin_status altair_run(const void* parameter);
 
 #endif

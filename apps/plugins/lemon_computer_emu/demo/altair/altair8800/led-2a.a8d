@@ -1,0 +1,18 @@
+A8DEMO 1
+name=OUT latch 2A
+principle=MVI loads A then OUT FF updates the output latch.
+start=0000
+bytes=3E 2A D3 FF 76
+switches=0000
+expect=OUT FF=2A then HLT
+step=SWITCHES START
+step=EXAMINE
+step=DEPOSIT
+step=DEPOSIT NEXT
+step=DEPOSIT NEXT
+step=DEPOSIT NEXT
+step=DEPOSIT NEXT
+step=SWITCHES START
+step=EXAMINE
+step=SWITCHES FINAL
+step=RUN

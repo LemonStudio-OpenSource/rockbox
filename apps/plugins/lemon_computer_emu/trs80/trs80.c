@@ -3,16 +3,20 @@
 #include "plugin.h"
 #include "../core/logger.h"
 #include "../core/mempool.h"
+#include "../core/ui.h"
 #include "t80core.h"
 #include "t80video.h"
 
 /* ============================================================
    TRS-80 Model I / III (Level II) emulator for Rockbox (UI layer)
 
-   Layout (320x240), identical skeleton to apple2:
-     0   - 12   status bar (1 line, 10-Fixed)
-     12  - 204  TRS-80 video (320x192, 64x16 chars, 5x12 each)
-     204 - 240  virtual keyboard (3 rows x 20 cols, 10-Fixed)
+   Layout (320x240):
+     0   - 30   machine title and live CPU status
+     30  - 158  TRS-80 video (64x16 chars, original 5x7 glyphs)
+     161 - 187  keyboard heading and a separate ASCII input line
+     187 - 223  virtual keyboard (3 rows x 20 cols, 10-Fixed)
+     223 - 240  host operation hints
+   Only empty video scanlines are compacted on a 320x240 display.
 
    Keyboard: virtual keys (including shifted symbols such as ! " ( )
    ) are turned straight into matrix presses during replay.  The
@@ -117,36 +121,68 @@ static bool load_roms(void) {
 }
 
 /* ============================================================
-   Screen layout (320x240) - mirrors apple2
+   Host UI: match the Altair palette; emulated phosphor stays untouched.
+   All host regions are reserved before fitting the video into its area.
    ============================================================ */
-#define VIDEO_W   320
-#define VIDEO_TOP 12
-#define VIDEO_H   192
-#define KEY_TOP   (VIDEO_TOP + VIDEO_H)   /* 204 */
-#define KEY_H     12
-#define KEY_ROWS  3
-#define KEY_COLS  20
-#define KEY_TOTAL (KEY_ROWS * KEY_COLS)
-#define KB_PAGES  3
+#define VIDEO_W       320
+#define VIDEO_TOP     30
+#define VIDEO_H       192
+#define VIDEO_ROW_H   8
+#define VIDEO_ROWS    16
+#define VIDEO_COMPACT_H (VIDEO_ROWS * VIDEO_ROW_H)
+#define KEY_H         12
+#define KEY_ROWS      3
+#define KEY_COLS      20
+#define KEY_TOTAL     (KEY_ROWS * KEY_COLS)
+#define KB_PAGES      3
+#define FOOTER_TOP    (LCD_HEIGHT - 17)
+#define KEY_TOP       (FOOTER_TOP - KEY_ROWS * KEY_H)
+#define INPUT_TOP     (KEY_TOP - 10)
+#define KEY_TITLE_TOP (INPUT_TOP - 16)
+#define VIDEO_BOTTOM  (KEY_TITLE_TOP - 2)
 
-#define COLOR_BG      0x0000
-#define COLOR_TEXT    0xFFFF
-#define COLOR_STATUS  0xFFFF
-#define COLOR_KEY_SEL 0xFFFF
+#define COLOR_BG      LCD_RGBPACK(12, 19, 29)
+#define COLOR_SURFACE LCD_RGBPACK(23, 36, 51)
+#define COLOR_EDGE    LCD_RGBPACK(49, 68, 86)
+#define COLOR_TEXT    LCD_RGBPACK(232, 238, 242)
+#define COLOR_MUTED   LCD_RGBPACK(147, 166, 181)
+#define COLOR_ACCENT  LCD_RGBPACK(242, 179, 95)
+#define COLOR_GREEN   LCD_RGBPACK(112, 219, 165)
 
-/* ============================================================
-   Font (Rockbox system font for status + virtual keyboard,
-   exactly as apple2; the video uses t80_fb + lcd_bitmap_part)
-   ============================================================ */
-static struct font* fixed_font = NULL;
+/* 10-Fixed is only for the ASCII virtual keys, never for host CJK text. */
+static int fixed_font_id = -1;
+static fb_data *saved_backdrop;
+static struct viewport *saved_viewport;
+static unsigned int saved_foreground, saved_background;
+static int saved_drawmode;
+
+static enum plugin_status trs80_cleanup(enum plugin_status status) {
+    logger_flush(&trs80_log);
+    rb->lcd_set_viewport(NULL);
+    rb->lcd_setfont(FONT_UI);
+    if (fixed_font_id >= 0) {
+        rb->font_unload(fixed_font_id);
+        fixed_font_id = -1;
+    }
+    rb->lcd_set_drawmode(saved_drawmode);
+    rb->lcd_set_foreground(saved_foreground);
+    rb->lcd_set_background(saved_background);
+    rb->lcd_set_backdrop(saved_backdrop);
+    rb->lcd_set_viewport(saved_viewport);
+    rb->button_clear_queue();
+#ifdef HAVE_WHEEL_POSITION
+    rb->wheel_send_events(true);
+#endif
+    return status;
+}
 
 static bool init_font(void) {
-    fixed_font = rb->font_load("/.rockbox/fonts/10-Fixed.fnt");
-    if (!fixed_font) {
-        rb->splash(HZ * 2, "Font not found");
+    fixed_font_id = rb->font_load("/.rockbox/fonts/10-Fixed.fnt");
+    if (fixed_font_id < 0) {
+        le_ui_splash(HZ * 2, "找不到 10-Fixed.fnt 字体");
         return false;
     }
-    rb->lcd_setfont(fixed_font);
+    rb->lcd_setfont(fixed_font_id);
     return true;
 }
 
@@ -225,11 +261,16 @@ static bool char_to_matrix_ex(char ch, int* row, int* bit, bool* shift) {
    ============================================================ */
 static char input_buf[128];
 static int  input_len = 0;
+static enum plugin_status command_status;
 
 static char replay_buf[4096];
 static int  replay_len = 0;
 static int  replay_pos = -1;
-static int  replay_frames = 0;
+/* 40 ms pressed/released at the Model I clock; enough for ROM debounce.
+   A line terminator gets extra release time while BASIC parses the line. */
+#define TRS80_CLOCK_HZ 1774080
+#define REPLAY_KEY_CYCLES (TRS80_CLOCK_HZ / 25)
+static int  replay_cycles = 0;
 
 static char lp_lines[2][64];
 static int  lp_timer = 0;
@@ -239,7 +280,7 @@ static int  lp_timer = 0;
 static void rebuild_keyboard(void) {
     for (int i = 0; i < 8; i++) trs_kb_row[i] = 0x00;
 
-    if (replay_pos >= 0 && replay_pos < replay_len && replay_frames > 0) {
+    if (replay_pos >= 0 && replay_pos < replay_len && replay_cycles > 0) {
         int r, b;
         bool sh;
         if (char_to_matrix_ex(replay_buf[replay_pos], &r, &b, &sh)) {
@@ -252,24 +293,28 @@ static void rebuild_keyboard(void) {
 static void start_replay(void) {
     if (replay_len == 0) return;
     replay_pos = 0;
-    replay_frames = 2;
+    replay_cycles = REPLAY_KEY_CYCLES;
     rebuild_keyboard();
 }
 
-static void step_replay(void) {
+static void step_replay(int cycles) {
     if (replay_pos < 0) return;
-    if (replay_frames > 0) {
-        replay_frames--;
-        if (replay_frames == 0) {
-            /* release current char, advance */
-            for (int i = 0; i < 8; i++) trs_kb_row[i] = 0x00;
-            replay_pos++;
-            if (replay_pos >= replay_len) {
+    if (replay_cycles < 0) {
+        replay_cycles += cycles;
+        if (replay_cycles >= 0) {
+            replay_cycles = REPLAY_KEY_CYCLES;
+            rebuild_keyboard();
+        }
+    } else {
+        replay_cycles -= cycles;
+        if (replay_cycles <= 0) {
+            bool newline = replay_buf[replay_pos] == '\r';
+            for (int i = 0; i < 8; i++) trs_kb_row[i] = 0;
+            if (++replay_pos >= replay_len) {
                 replay_len = 0;
                 replay_pos = -1;
             } else {
-                replay_frames = 2;
-                rebuild_keyboard();
+                replay_cycles = -REPLAY_KEY_CYCLES * (newline ? 5 : 1);
             }
         }
     }
@@ -281,9 +326,19 @@ static bool load_program_from_path(const char* path) {
     size_t size = rb->ffilesize(fd);
     if (size == 0) { rb->close(fd); return false; }
     if (size > sizeof(replay_buf) - 1) size = sizeof(replay_buf) - 1;
-    size_t rd = rb->read(fd, replay_buf, size);
+    ssize_t rd = rb->read(fd, replay_buf, size);
     rb->close(fd);
-    replay_len = (int)rd;
+    if (rd <= 0) return false;
+    replay_len = 0;
+    for (ssize_t i = 0; i < rd; i++) {
+        char ch = replay_buf[i];
+        if (ch == '\r') {
+            if (i + 1 < rd && replay_buf[i + 1] == '\n') i++;
+            replay_buf[replay_len++] = '\r';
+        } else {
+            replay_buf[replay_len++] = ch == '\n' ? '\r' : ch;
+        }
+    }
     start_replay();
     return true;
 }
@@ -327,7 +382,7 @@ static void list_programs(void) {
 
     DIR* dir = rb->opendir(PROG_DIR);
     if (!dir) {
-        rb->snprintf(lp_lines[0], sizeof(lp_lines[0]), "(no program dir)");
+        rb->snprintf(lp_lines[0], sizeof(lp_lines[0]), "找不到程序目录");
         return;
     }
     int idx = 0;
@@ -350,7 +405,7 @@ static void list_programs(void) {
     }
     rb->closedir(dir);
     if (idx == 0)
-        rb->snprintf(lp_lines[0], sizeof(lp_lines[0]), "(no .txt programs)");
+        rb->snprintf(lp_lines[0], sizeof(lp_lines[0]), "目录中没有文本程序");
 }
 
 /* ============================================================
@@ -407,31 +462,31 @@ static void cc_lookup(const char* abbr) {
             char out[128];
             rb->snprintf(out, sizeof(out), "%s - %s", table[i].band,
                          table[i].name);
-            rb->splash(HZ * 3, out);
+            le_ui_splash(HZ * 3, out);
             return;
         }
     }
-    rb->splash(HZ * 2, "UNKNOWN ABBR");
+    le_ui_splash(HZ * 2, "未找到这个角色缩写");
 }
 
 /* Handle PLAY / short commands. Returns true when the caller should
    exit the emulator (EX command). */
 static bool handle_play(void) {
     if (input_len == 1 && input_buf[0] == 'S') {
-        if (save_state()) rb->splash(HZ, "SAVED");
-        else              rb->splash(HZ, "SAVE FAIL");
+        if (save_state()) le_ui_splash(HZ, "状态已保存");
+        else              le_ui_splash(HZ, "保存失败");
         input_len = 0; input_buf[0] = 0;
         return false;
     }
     if (input_len == 1 && input_buf[0] == 'R') {
-        if (restore_state()) rb->splash(HZ, "RESTORED");
-        else                 rb->splash(HZ, "NO STATE");
+        if (restore_state()) le_ui_splash(HZ, "状态已恢复");
+        else                 le_ui_splash(HZ, "没有可用存档");
         input_len = 0; input_buf[0] = 0;
         return false;
     }
     if (input_len == 1 && input_buf[0] == 'P') {
-        if (load_program_from_path(PROG_DEFAULT)) rb->splash(HZ, "LOADING");
-        else                                      rb->splash(HZ, "NO FILE");
+        if (load_program_from_path(PROG_DEFAULT)) le_ui_splash(HZ, "正在载入程序");
+        else                                      le_ui_splash(HZ, "未找到程序文件");
         input_len = 0; input_buf[0] = 0;
         return false;
     }
@@ -439,23 +494,44 @@ static bool handle_play(void) {
         char path[128];
         rb->snprintf(path, sizeof(path), "%s/%s", PROG_DIR, input_buf + 2);
         bool ok = load_program_from_path(path);
-        if (ok) rb->splash(HZ, "LOADING");
-        else    rb->splash(HZ, "NO FILE");
+        if (ok) le_ui_splash(HZ, "正在载入程序");
+        else    le_ui_splash(HZ, "未找到程序文件");
         input_len = 0; input_buf[0] = 0;
         return false;
     }
     if (input_len == 2 && input_buf[0] == 'L' && input_buf[1] == 'P') {
         list_programs();
+        char programs[160];
+        rb->snprintf(programs, sizeof(programs), "%s\n%s", lp_lines[0], lp_lines[1]);
+        le_ui_splash(HZ * 3, programs);
         input_len = 0; input_buf[0] = 0;
         return false;
     }
     if (input_len == 1 && input_buf[0] == 'A') {
-        rb->splash(HZ * 3, "TRS-80 for Rockbox");
+        le_ui_splash(HZ * 3, "Rockbox 的 TRS-80 模拟器");
         input_len = 0; input_buf[0] = 0;
         return false;
     }
     if (input_len == 1 && input_buf[0] == 'H') {
-        rb->splash(HZ * 3, "S R P LP A H RST EX B CC");
+        static const char * const lines[] = {
+            "TRS-80 快捷命令", "输入命令后按播放键确认。",
+            "滚轮选键，中键输入。", "PG 或 >：切换键盘页。",
+            "SP 或 _：输入空格。", "左键删除；右键复位。",
+            "空输入按播放：发送回车。", "开机 MEM SIZE?：空输入按播放。",
+            "S：保存；R：恢复存档。",
+            "P：加载默认文本程序。", "P 文件名：加载指定程序。",
+            "LP：查看程序列表。", "A：关于；H：帮助。",
+            "RST：复位；EX：退出。", "B：BanG Dream! 彩蛋。",
+            "CC 缩写：查询角色。", "菜单键返回电脑列表。"
+        };
+#ifdef HAVE_WHEEL_POSITION
+        /* The host help scrolls with button events, unlike our raw wheel. */
+        rb->wheel_send_events(true);
+#endif
+        command_status = le_ui_help(lines, sizeof(lines) / sizeof(lines[0]));
+#ifdef HAVE_WHEEL_POSITION
+        rb->wheel_send_events(false);
+#endif
         input_len = 0; input_buf[0] = 0;
         return false;
     }
@@ -463,17 +539,17 @@ static bool handle_play(void) {
         && input_buf[2] == 'T') {
         warm_reset();
         replay_pos = replay_len = 0;
-        rb->splash(HZ, "RESET");
+        le_ui_splash(HZ, "已复位");
         input_len = 0; input_buf[0] = 0;
         return false;
     }
     if (input_len == 2 && input_buf[0] == 'E' && input_buf[1] == 'X') {
-        rb->splash(HZ * 3, "EXITING...");
+        le_ui_splash(HZ * 3, "正在返回电脑列表…");
         input_len = 0; input_buf[0] = 0;
         return true;
     }
     if (input_len == 1 && input_buf[0] == 'B') {
-        rb->splash(HZ * 2, "Yes! BanG Dream!");
+        le_ui_splash(HZ * 2, "Yes! BanG Dream!");
         input_len = 0; input_buf[0] = 0;
         return false;
     }
@@ -522,58 +598,162 @@ static void warm_reset(void) {
     trs80_reset();
 }
 
+static void ui_box(int x, int y, int width, int height,
+                   unsigned int color) {
+    if (width <= 0 || height <= 0) return;
+    rb->lcd_set_foreground(color);
+    rb->lcd_fillrect(x, y, width, height);
+}
+
+static void ui_text(int x, int y, const char *text, unsigned int color) {
+    rb->lcd_set_foreground(color);
+    rb->lcd_set_drawmode(DRMODE_FG);
+    le_ui_putsxy(x, y, text);
+    rb->lcd_set_drawmode(DRMODE_SOLID);
+}
+
 static void draw_status(void) {
     char buf[64];
-    rb->lcd_set_foreground(COLOR_STATUS);
-    rb->snprintf(buf, sizeof(buf), "TRS-80 PC:%04X A:%02X F:%02X",
+    const char *state = replay_pos >= 0 ? "正在发送" : "输入就绪";
+    ui_text(6, 5, "TRS-80 / LEVEL II", COLOR_ACCENT);
+    ui_text(LCD_WIDTH - 6 - le_ui_width(state), 2, state,
+            replay_pos >= 0 ? COLOR_ACCENT : COLOR_GREEN);
+    rb->snprintf(buf, sizeof(buf), "PC:%04X  A:%02X  F:%02X",
                  trs80_get_pc(), trs80_get_a(), trs80_get_f());
-    rb->lcd_puts(0, 0, buf);
+    ui_text(6, 20, buf, COLOR_MUTED);
+    if (LCD_WIDTH >= 280)
+        ui_text(LCD_WIDTH - 72, 20, "64x16 ASCII", COLOR_MUTED);
+    ui_box(6, VIDEO_TOP - 1, LCD_WIDTH - 12, 1, COLOR_EDGE);
+}
+
+static void draw_video(void) {
+    int width = LCD_WIDTH < VIDEO_W ? LCD_WIDTH : VIDEO_W;
+    int height = width * VIDEO_COMPACT_H / VIDEO_W;
+    int available = VIDEO_BOTTOM - VIDEO_TOP;
+    if (available <= 0) return;
+    if (height > available) {
+        height = available;
+        width = height * VIDEO_W / VIDEO_COMPACT_H;
+    }
+    if (width <= 0 || height <= 0) return;
+    t80_render_video();
+    /* Text keeps all seven ink rows plus its cursor/descender row.
+       Semigraphics also fit all three block bands in these eight rows.
+       Forward compaction is safe: every source offset >= its destination.
+       Smaller LCDs retain the existing nearest-neighbor fallback. */
+    for (int y = 0; y < height; y++) {
+        int compact_y = y * VIDEO_COMPACT_H / height;
+        int source_y = (compact_y / VIDEO_ROW_H) * (VIDEO_H / VIDEO_ROWS)
+                     + compact_y % VIDEO_ROW_H;
+        int source = source_y * VIDEO_W;
+        for (int x = 0; x < width; x++)
+            le_fb[y * width + x] = le_fb[source + x * VIDEO_W / width];
+    }
+    ui_box(0, VIDEO_TOP, LCD_WIDTH, available, LCD_RGBPACK(0, 0, 0));
+    rb->lcd_bitmap_part(le_fb, 0, 0, width, (LCD_WIDTH - width) / 2,
+                        VIDEO_TOP + (available - height) / 2, width, height);
+}
+
+static void draw_input(void) {
+    int visible = (LCD_WIDTH - 24) / 6;
+    int start = input_len > visible ? input_len - visible : 0;
+    ui_text(6, INPUT_TOP, ">", COLOR_ACCENT);
+    if (input_len > 0) {
+        ui_text(18, INPUT_TOP, input_buf + start, COLOR_TEXT);
+        ui_box(18 + (input_len - start) * 6, INPUT_TOP + 7, 5, 1,
+               COLOR_ACCENT);
+    } else {
+        const char *hint = LCD_WIDTH >= 280
+            ? "H + PLAY: HELP  LEFT:DEL  RIGHT:RESET" : "H + PLAY: HELP";
+        ui_text(18, INPUT_TOP, hint, COLOR_MUTED);
+    }
 }
 
 static void draw_keyboard(void) {
-    int r, c;
-    for (r = 0; r < KEY_ROWS; r++) {
+    static const char * const pages[] = { "ABC", "123", "SYM" };
+    char heading[48];
+    ui_box(0, KEY_TITLE_TOP, LCD_WIDTH, 15, COLOR_SURFACE);
+    ui_box(0, KEY_TITLE_TOP, 3, 15, COLOR_ACCENT);
+    ui_text(6, KEY_TITLE_TOP, "滚轮选键", COLOR_TEXT);
+    if (replay_pos >= 0)
+        rb->snprintf(heading, sizeof(heading), "%d/%d  %s %d/3",
+                     replay_pos + 1, replay_len, pages[kb_page], kb_page + 1);
+    else
+        rb->snprintf(heading, sizeof(heading), "%s %d/3", pages[kb_page],
+                     kb_page + 1);
+    if (le_ui_width(heading) + le_ui_width("滚轮选键") + 18 > LCD_WIDTH)
+        rb->snprintf(heading, sizeof(heading), "%s %d/3", pages[kb_page],
+                     kb_page + 1);
+    ui_text(LCD_WIDTH - 6 - le_ui_width(heading), KEY_TITLE_TOP + 3,
+            heading, COLOR_ACCENT);
+    draw_input();
+    rb->lcd_setfont(fixed_font_id);
+    for (int r = 0; r < KEY_ROWS; r++) {
         int ly = KEY_TOP + r * KEY_H;
-        for (c = 0; c < KEY_COLS; c++) {
-            char buf2[4];
-            int lx = c * (VIDEO_W / KEY_COLS);
-            int sel = (r * KEY_COLS + c == kb_index);
+        for (int c = 0; c < KEY_COLS; c++) {
+            char label[4];
+            int lx = c * LCD_WIDTH / KEY_COLS;
+            int cell_width = (c + 1) * LCD_WIDTH / KEY_COLS - lx;
+            int text_width, text_height;
+            bool selected = r * KEY_COLS + c == kb_index;
             if (kb_cell_page(r, c)) {
-                buf2[0] = 'P'; buf2[1] = 'G'; buf2[2] = '\0';
+                rb->strlcpy(label, cell_width < 13 ? ">" : "PG", sizeof(label));
             } else {
                 char ch = kb_get(r, c);
-                if (ch == ' ') {
-                    buf2[0] = 'S'; buf2[1] = 'P'; buf2[2] = '\0';
-                } else {
-                    buf2[0] = ch ? ch : ' ';
-                    buf2[1] = '\0';
+                if (ch == ' ')
+                    rb->strlcpy(label, cell_width < 13 ? "_" : "SP", sizeof(label));
+                else {
+                    label[0] = ch ? ch : ' ';
+                    label[1] = '\0';
                 }
             }
-
-            if (sel) {
-                rb->lcd_set_foreground(COLOR_BG);
-                rb->lcd_set_background(COLOR_KEY_SEL);
-            } else {
-                rb->lcd_set_foreground(COLOR_TEXT);
-                rb->lcd_set_background(COLOR_BG);
-            }
-            rb->lcd_putsxy(lx, ly, buf2);
+            ui_box(lx, ly, cell_width - 1, KEY_H - 1,
+                   selected ? COLOR_ACCENT : COLOR_SURFACE);
+            rb->font_getstringsize((const unsigned char *)label, &text_width,
+                                   &text_height, fixed_font_id);
+            rb->lcd_set_foreground(selected ? COLOR_BG : COLOR_TEXT);
+            rb->lcd_set_drawmode(DRMODE_FG);
+            rb->lcd_putsxy(lx + (cell_width - 1 - text_width) / 2,
+                           ly + (KEY_H - 1 - text_height) / 2, label);
+            rb->lcd_set_drawmode(DRMODE_SOLID);
         }
+    }
+}
+
+static void draw_ui(bool full, bool video, bool status, bool keyboard) {
+    rb->lcd_set_viewport(NULL);
+    rb->lcd_setfont(FONT_SYSFIXED);
+    rb->lcd_set_drawmode(DRMODE_SOLID);
+    rb->lcd_set_background(COLOR_BG);
+    if (full) rb->lcd_clear_display();
+    if (status || full) {
+        ui_box(0, 0, LCD_WIDTH, VIDEO_TOP, COLOR_BG);
+        draw_status();
+    }
+    if (video || full) {
+        draw_video();
+        trs80_video_clean();
+    }
+    if (keyboard || full) {
+        ui_box(0, KEY_TITLE_TOP, LCD_WIDTH, LCD_HEIGHT - KEY_TITLE_TOP,
+               COLOR_BG);
+        draw_keyboard();
+        ui_box(6, FOOTER_TOP, LCD_WIDTH - 12, 1, COLOR_EDGE);
+        const char *hint = "中键输入 播放发送 菜单返回";
+        if (le_ui_width(hint) > LCD_WIDTH - 12)
+            hint = "中键输入 播放发送";
+        ui_text(6, FOOTER_TOP + 2, hint, COLOR_MUTED);
     }
     rb->lcd_set_foreground(COLOR_TEXT);
     rb->lcd_set_background(COLOR_BG);
-}
-
-static void draw_ui(void) {
-    rb->lcd_clear_display();
-    rb->lcd_set_background(COLOR_BG);
-    draw_status();
-    t80_render_video();
-    rb->lcd_bitmap_part((fb_data*)t80_fb, 0, 0, VIDEO_W, 0, VIDEO_TOP,
-                        VIDEO_W, VIDEO_H);
-    rb->lcd_update_rect(0, VIDEO_TOP, VIDEO_W, VIDEO_H);
-    draw_keyboard();
-    rb->lcd_update();
+    if (full) rb->lcd_update();
+    else {
+        if (status) rb->lcd_update_rect(0, 0, LCD_WIDTH, VIDEO_TOP);
+        if (video) rb->lcd_update_rect(0, VIDEO_TOP, LCD_WIDTH,
+                                     VIDEO_BOTTOM - VIDEO_TOP);
+        if (keyboard) rb->lcd_update_rect(0, KEY_TITLE_TOP, LCD_WIDTH,
+                                         LCD_HEIGHT - KEY_TITLE_TOP);
+    }
 }
 
 /* ============================================================
@@ -581,21 +761,30 @@ static void draw_ui(void) {
    ============================================================ */
 #ifdef HAVE_WHEEL_POSITION
 static int last_wheel = -1;
+static int wheel_remainder = 0;
 #endif
 
 enum plugin_status trs80_run(const void* parameter) {
     (void)parameter;
+    saved_viewport = rb->lcd_set_viewport(NULL);
+    saved_backdrop = rb->lcd_get_backdrop();
+    saved_foreground = rb->lcd_get_foreground();
+    saved_background = rb->lcd_get_background();
+    saved_drawmode = rb->lcd_get_drawmode();
+    rb->lcd_set_backdrop(NULL);
+    rb->button_clear_queue();
     log_init();
 
 #ifdef HAVE_WHEEL_POSITION
+    last_wheel = -1;
+    wheel_remainder = 0;
     rb->wheel_send_events(false);
 #endif
 
     LOG("=== TRS-80 START ===");
 
     if (!init_font()) {
-        logger_flush(&trs80_log);
-        return PLUGIN_ERROR;
+        return trs80_cleanup(PLUGIN_ERROR);
     }
 
     /* the framebuffer and the RAM image are shared with the other
@@ -606,9 +795,8 @@ enum plugin_status trs80_run(const void* parameter) {
     le_ram_clear();
 
     if (!load_roms()) {
-        rb->splash(HZ * 2, "TRS-80 ROMs not found");
-        logger_flush(&trs80_log);
-        return PLUGIN_ERROR;
+        le_ui_splash(HZ * 2, "未找到 TRS-80 ROM 文件");
+        return trs80_cleanup(PLUGIN_ERROR);
     }
 
     trs80_init(&trs80_log);
@@ -616,56 +804,93 @@ enum plugin_status trs80_run(const void* parameter) {
     kb_page = 0;
     kb_index = 0;
     input_len = 0; input_buf[0] = 0;
-    replay_len = 0; replay_pos = -1; replay_frames = 0;
+    command_status = PLUGIN_OK;
+    replay_len = 0; replay_pos = -1; replay_cycles = 0;
     lp_timer = 0;
 
     int btn;
+    long last_tick = *rb->current_tick;
+    long next_video = last_tick;
+    long next_status = last_tick;
+    int cycle_credit = TRS80_CLOCK_HZ / HZ;
+    int previous_replay = replay_pos;
+    bool full_redraw = true;
     while (1) {
-        for (int i = 0; i < 3000; i++) {
-            if (!trs80_step()) break;
+        long now = *rb->current_tick;
+        long elapsed = now - last_tick;
+        last_tick = now;
+        /* Bound catch-up after host dialogs; never race through seconds of
+           queued keys when returning from help, save or program selection. */
+        if (elapsed > HZ / 10) elapsed = HZ / 10;
+        cycle_credit += elapsed * (TRS80_CLOCK_HZ / HZ);
+        if (cycle_credit > TRS80_CLOCK_HZ / 10)
+            cycle_credit = TRS80_CLOCK_HZ / 10;
+        /* Short slices keep event polling responsive; cycle_credit preserves
+           the guest's overall timing across iterations. */
+        int budget = TRS80_CLOCK_HZ / 500;
+        while (cycle_credit > 0 && budget > 0) {
+            int cycles = trs80_step();
+            if (cycles <= 0) break;
+            cycle_credit -= cycles;
+            budget -= cycles;
+            step_replay(cycles);
         }
-
-        step_replay();
+        bool keyboard_dirty = replay_pos != previous_replay;
+        previous_replay = replay_pos;
         if (lp_timer > 0) lp_timer--;
 
 #ifdef HAVE_WHEEL_POSITION
+        int old_index = kb_index;
         int wheel = rb->wheel_status();
         if (wheel >= 0 && last_wheel >= 0) {
             int delta = wheel - last_wheel;
             if (delta < -48) delta += 96;
             else if (delta > 48) delta -= 96;
-            if (delta >= 2) {
-                kb_index += delta / 2;
-                if (kb_index >= KEY_TOTAL) kb_index -= KEY_TOTAL;
-            } else if (delta <= -2) {
-                kb_index += delta / 2;
-                if (kb_index < 0) kb_index += KEY_TOTAL;
-            }
+            /* Keep odd wheel-position deltas instead of dropping them. */
+            int wheel_delta = delta + wheel_remainder;
+            int movement = wheel_delta / 2;
+            wheel_remainder = wheel_delta % 2;
+            if (movement)
+                kb_index = (kb_index + movement + KEY_TOTAL) % KEY_TOTAL;
+        } else {
+            wheel_remainder = 0;
         }
         last_wheel = wheel;
+        if (kb_index != old_index) keyboard_dirty = true;
 #endif
 
         while ((btn = rb->button_get(false)) != 0) {
             if (btn & BUTTON_REL) continue;
-            if (btn & BUTTON_REPEAT) continue;
+            if (btn & BUTTON_REPEAT) {
+                /* Repeat navigation only; keep key insertion and commands
+                   edge-triggered. */
+                if (!(btn & (BUTTON_SCROLL_FWD | BUTTON_SCROLL_BACK)))
+                    continue;
+                btn &= ~BUTTON_REPEAT;
+            }
+            keyboard_dirty = true;
+            if (rb->default_event_handler(btn) == SYS_USB_CONNECTED)
+                return trs80_cleanup(PLUGIN_USB_CONNECTED);
 
             if (btn == BUTTON_MENU) {
                 LOG("=== TRS-80 EXIT ===");
-                logger_flush(&trs80_log);
-#ifdef HAVE_WHEEL_POSITION
-                rb->wheel_send_events(true);
-#endif
-                return PLUGIN_OK;
+                return trs80_cleanup(PLUGIN_OK);
             }
             if (btn == BUTTON_PLAY) {
                 if (replay_pos < 0) {
                     if (submit_input()) {
-                        logger_flush(&trs80_log);
-#ifdef HAVE_WHEEL_POSITION
-                        rb->wheel_send_events(true);
-#endif
-                        return PLUGIN_OK;
+                        return trs80_cleanup(PLUGIN_OK);
                     }
+                    if (command_status != PLUGIN_OK)
+                        return trs80_cleanup(command_status);
+                    /* Host dialogs paint over the emulator. */
+                    full_redraw = true;
+                    last_tick = *rb->current_tick;
+                    cycle_credit = 0;
+#ifdef HAVE_WHEEL_POSITION
+                    last_wheel = -1;
+                    wheel_remainder = 0;
+#endif
                 }
             } else if (btn == BUTTON_SELECT) {
                 int r = kb_index / KEY_COLS;
@@ -685,7 +910,7 @@ enum plugin_status trs80_run(const void* parameter) {
             } else if (btn == BUTTON_RIGHT) {
                 warm_reset();
                 input_len = 0; input_buf[0] = 0;
-                replay_len = 0; replay_pos = -1; replay_frames = 0;
+                replay_len = 0; replay_pos = -1; replay_cycles = 0;
             } else if (btn == BUTTON_SCROLL_FWD) {
                 kb_index++;
                 if (kb_index >= KEY_TOTAL) kb_index = 0;
@@ -695,7 +920,15 @@ enum plugin_status trs80_run(const void* parameter) {
             }
         }
 
-        draw_ui();
+        now = *rb->current_tick;
+        bool video_dirty = trs80_video_dirty() && now >= next_video;
+        bool status_dirty = now >= next_status || keyboard_dirty;
+        if (full_redraw || keyboard_dirty || video_dirty || status_dirty) {
+            draw_ui(full_redraw, video_dirty, status_dirty, keyboard_dirty);
+            if (full_redraw || video_dirty) next_video = now + MAX(1, HZ / 20);
+            if (full_redraw || status_dirty) next_status = now + MAX(1, HZ / 4);
+            full_redraw = false;
+        }
         rb->yield();
     }
 }
